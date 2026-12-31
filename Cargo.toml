@@ -1,0 +1,9 @@
+[package]
+name = "ooci"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "OCI images in object stores: publish, pull, sign and verify without a registry server"
+repository = "https://github.com/platform-engineering-labs/ooci"
+
+[dependencies]
