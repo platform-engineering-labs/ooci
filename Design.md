@@ -195,7 +195,7 @@ an image and the object that answers `/v2/` may.
 
 - **A manifest is written with its digest beside it.** Every manifest and index, under a tag
   and under its digest, and every list of what refers to an image, under `referrers/` and
-  under its tag, is written with the metadata `docker-content-digest`, whose value is the
+  under its tag, is written with the metadata `dockercontentdigest`, whose value is the
   digest of the object's own bytes: `sha256:<hex>`. A blob, the list of tags and the object
   that answers `/v2/` have none.
   - A registry answers a manifest with the header `Docker-Content-Digest`. An object store
@@ -1024,22 +1024,26 @@ And one thing more, which only some clients need:
   they get the manifest and take its digest themselves. Apple's `container` does not, and
   refuses a registry that does not send it.
   - An object store does not send the header, but it sends what a manifest was written with,
-    its digest as the metadata `docker-content-digest`, as a header of its own:
+    its digest as the metadata `dockercontentdigest`, as a header of its own:
 
     | Store | The header it sends |
     |---|---|
-    | S3 | `x-amz-meta-docker-content-digest` |
-    | Google Cloud Storage | `x-goog-meta-docker-content-digest` |
-    | Azure Blob Storage | `x-ms-meta-docker_content_digest` |
+    | S3 | `x-amz-meta-dockercontentdigest` |
+    | Google Cloud Storage | `x-goog-meta-dockercontentdigest` |
+    | Azure Blob Storage | `x-ms-meta-dockercontentdigest` |
 
   - So one rule in what serves the store makes the header: where a response has the store's
     header, its value is sent as `Docker-Content-Digest` as well. In front of S3, that is a
-    rule of the CDN that copies the response header `x-amz-meta-docker-content-digest` to
+    rule of the CDN that copies the response header `x-amz-meta-dockercontentdigest` to
     `Docker-Content-Digest`. The rule names the store's header, so it is a rule for what is
     behind it, and another store needs another.
-  - **Only the one for S3 has been shown:** with it, Apple's `container` pulled and ran an
-    image that was published here. The headers of the other two are what those stores are
-    documented to send, and no client has been tried against them.
+  - **Shown in front of S3 and of Azure Blob Storage:** with a function of the CDN in the
+    one and a rule of Front Door in the other, Apple's `container` pulled and ran an image
+    that was published here. Google Cloud's load balancer sends the store's header on and has
+    no rule that makes another of it. `docs/Serving.md` has how each is set up.
+  - **The name is one word** because Azure's metadata takes no hyphen and a rule of Front
+    Door takes no underscore: with one, the rule's own text is sent as the header, and
+    Docker and containerd, which check the header where it is sent, then fail.
   - A directory keeps no metadata, so what serves one works the digest out itself, or does
     without the clients that need it.
 

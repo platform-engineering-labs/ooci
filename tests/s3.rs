@@ -119,8 +119,8 @@ impl Drop for Emptied {
     }
 }
 
-/// What S3 has as the metadata `docker-content-digest` of the object at
-/// `url`, which is what it answers as `x-amz-meta-docker-content-digest`.
+/// What S3 has as the metadata `dockercontentdigest` of the object at
+/// `url`, which is what it answers as `x-amz-meta-dockercontentdigest`.
 fn digest_said(url: &str) -> Option<String> {
     let (bucket, key) = url.strip_prefix("s3://").unwrap().split_once('/').unwrap();
     let output = Command::new("aws")
@@ -139,7 +139,7 @@ fn digest_said(url: &str) -> Option<String> {
     }
     let said: Option<std::collections::BTreeMap<String, String>> =
         serde_json::from_slice(&output.stdout).unwrap();
-    said.unwrap_or_default().remove("docker-content-digest")
+    said.unwrap_or_default().remove("dockercontentdigest")
 }
 
 /// Every object of a store.
@@ -259,7 +259,7 @@ fn an_index_is_published_to_a_bucket_and_pulled_from_it() {
         assert_eq!(said, Some(digest.to_string()), "{key}");
         let said = store.0.metadata(&k(&key)).unwrap().unwrap();
         assert_eq!(
-            said.get("docker-content-digest"),
+            said.get("dockercontentdigest"),
             Some(&digest.to_string()),
             "{key}"
         );

@@ -249,7 +249,7 @@ fn an_image_is_signed_and_verified() {
             true => assert!(said.is_empty(), "{key}"),
             false => {
                 let digest = Digest::of(&get(&*p.store, key)).to_string();
-                assert_eq!(said.get("docker-content-digest"), Some(&digest), "{key}");
+                assert_eq!(said.get("dockercontentdigest"), Some(&digest), "{key}");
             }
         }
     }
@@ -285,7 +285,7 @@ fn an_image_is_signed_and_verified() {
     ] {
         let said = p.store.metadata(&k(&key)).unwrap().unwrap();
         let digest = Digest::of(&get(&*p.store, &key)).to_string();
-        assert_eq!(said.get("docker-content-digest"), Some(&digest), "{key}");
+        assert_eq!(said.get("dockercontentdigest"), Some(&digest), "{key}");
     }
     assert_eq!(
         p.registry.referrers(name, &p.image.digest).unwrap().len(),

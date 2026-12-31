@@ -536,7 +536,7 @@ fn a_platform_is_added_to_a_tag_in_a_store() {
         ] {
             let said = store.metadata(&common::k(&key)).unwrap().unwrap();
             assert_eq!(
-                said.get("docker-content-digest"),
+                said.get("dockercontentdigest"),
                 Some(&both.digest.to_string()),
                 "{key}"
             );

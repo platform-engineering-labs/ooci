@@ -2593,8 +2593,8 @@ dependencies = [
 
 [[package]]
 name = "opki"
-version = "0.6.0"
-source = "git+https://github.com/platform-engineering-labs/opki?rev=78b2dc7d9bc606561512409a20002a9b485aa677#78b2dc7d9bc606561512409a20002a9b485aa677"
+version = "0.7.0"
+source = "git+https://github.com/platform-engineering-labs/opki?tag=v0.7.0#bc46ae2ab672a9a88fd4064d6b3ffd4e43bb19b4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

@@ -34,7 +34,7 @@ pub const CACHE_MUTABLE: &str = "no-cache";
 /// The name of the metadata that every manifest and index is written with,
 /// and every list of what refers to an image: the digest of the object's
 /// bytes, as `sha256:<hex>`.
-pub const DIGEST_METADATA: &str = "docker-content-digest";
+pub const DIGEST_METADATA: &str = "dockercontentdigest";
 /// The most bytes of a list of tags that are taken into memory: 4 MiB.
 pub const TAG_LIST_MAX: u64 = 4 * 1024 * 1024;
 /// How many times a list of tags is read and written again where another

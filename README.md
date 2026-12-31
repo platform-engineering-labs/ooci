@@ -234,20 +234,22 @@ it must do four things:
 And one thing more, which is optional: **answer a manifest with the header
 `Docker-Content-Digest`.** Docker, podman, containerd, skopeo and crane do without it. Apple's
 `container` refuses a registry that does not send it. A bucket cannot send that header, but
-ooci writes every manifest with its digest as the metadata `docker-content-digest`, and a
+ooci writes every manifest with its digest as the metadata `dockercontentdigest`, and a
 bucket sends an object's metadata back as a header of its own:
 
 | Store | The header it sends |
 |---|---|
-| S3 | `x-amz-meta-docker-content-digest` |
-| Google Cloud Storage | `x-goog-meta-docker-content-digest` |
-| Azure Blob Storage | `x-ms-meta-docker_content_digest` |
+| S3 | `x-amz-meta-dockercontentdigest` |
+| Google Cloud Storage | `x-goog-meta-dockercontentdigest` |
+| Azure Blob Storage | `x-ms-meta-dockercontentdigest` |
 
 So one rule in what serves the bucket makes the header a client asks for. In a CDN in front of
-S3: where a response has the header `x-amz-meta-docker-content-digest`, send its value as
+S3: where a response has the header `x-amz-meta-dockercontentdigest`, send its value as
 `Docker-Content-Digest` as well. The rule names the bucket's own header, so it is specific to
-what is behind it. Only the one for S3 has been shown, with Apple's `container` pulling and
-running an image that ooci published; the other two have not been tried. A store that an
+what is behind it. It has been shown in front of S3, with a function of the CDN, and in
+front of Azure Blob Storage, with a rule of Front Door: Apple's `container` pulled and ran an
+image that ooci published through each. Google Cloud's load balancer has no such rule.
+[docs/Serving.md](docs/Serving.md) has how each cloud is set up, and what was shown. A store that an
 earlier ooci published to has tags without the metadata: publishing an image again writes its
 tag again with it, and a manifest under its digest is put right by deleting it and publishing
 again.

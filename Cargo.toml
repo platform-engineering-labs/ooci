@@ -37,7 +37,7 @@ thiserror = "2.0.21"
 # Who may sign an image is its publisher: a domain's own X.509 PKI, its keys
 # and its certificates, and the rules a signer's chain is held to. Without
 # its features opki does no I/O.
-opki = { git = "https://github.com/platform-engineering-labs/opki", rev = "78b2dc7d9bc606561512409a20002a9b485aa677", default-features = false }
+opki = { git = "https://github.com/platform-engineering-labs/opki", tag = "v0.7.0", default-features = false }
 # The times in a signature, which opki's rules take.
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 # A signature's envelope is base64url, and the certificates in it base64.

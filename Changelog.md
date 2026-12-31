@@ -5,6 +5,11 @@ the version is 0.x, a minor release may change the API.
 
 ## Unreleased
 
+- **How a store is served in AWS, Google Cloud and Azure** is in `docs/Serving.md`, as each
+  was set up and pulled from with Docker, podman, containerd, skopeo, crane and Apple's
+  `container`.
+- **The metadata a manifest's digest is written as is `dockercontentdigest`**, one word, so
+  that it is one name in every store and a rule in front of any of them can name it.
 - **Names and references:** `Name`, which is `publisher/repo/image` with a domain for its
   publisher, and `Reference`, which is a name with a `Tag` or a `Digest`. A name alone is the
   tag `latest`. A tag of the form `sha256-<hex>`, with nothing after it or with `.` and
@@ -67,7 +72,7 @@ the version is 0.x, a minor release may change the API.
   platform do not undo each other.
 - **A manifest is written with its digest beside it:** every manifest and index, under a tag
   and under its digest, and every list of what refers to an image, has the metadata
-  `docker-content-digest`, which what serves a bucket can send as the header
+  `dockercontentdigest`, which what serves a bucket can send as the header
   `Docker-Content-Digest` for a client that asks for it, as Apple's `container` does. A tag
   that lacks it is written again when its image is published again.
 - **Platforms have a normal form,** which is containerd's: `arm64` and `arm64/v8` are one

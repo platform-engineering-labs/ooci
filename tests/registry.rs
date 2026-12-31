@@ -1092,7 +1092,7 @@ fn a_manifest_is_written_with_its_digest_beside_it() {
     let digest_of = |key: &str| {
         let bytes = get(&store.inner, key);
         [(
-            "docker-content-digest".to_string(),
+            "dockercontentdigest".to_string(),
             Digest::of(&bytes).to_string(),
         )]
         .into()
@@ -1110,8 +1110,8 @@ fn a_manifest_is_written_with_its_digest_beside_it() {
             false => assert!(said(&key).is_empty(), "{key}"),
         }
     }
-    assert_eq!(said(tag)["docker-content-digest"], index.digest.to_string());
-    assert_eq!(ooci::DIGEST_METADATA, "docker-content-digest");
+    assert_eq!(said(tag)["dockercontentdigest"], index.digest.to_string());
+    assert_eq!(ooci::DIGEST_METADATA, "dockercontentdigest");
 
     // a tag that is the same bytes and does not say their digest, as one
     // that an earlier publish wrote, is written again; a manifest under its
