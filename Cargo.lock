@@ -2614,8 +2614,8 @@ dependencies = [
 
 [[package]]
 name = "ostore"
-version = "0.0.0"
-source = "git+https://github.com/platform-engineering-labs/ostore?rev=0d56995dff53087f91efae4742777773eb29826a#0d56995dff53087f91efae4742777773eb29826a"
+version = "0.1.0"
+source = "git+https://github.com/platform-engineering-labs/ostore?tag=v0.1.0#70a65368313e143d438ee081fa709c993708d4e4"
 dependencies = [
  "aws-config",
  "aws-credential-types",

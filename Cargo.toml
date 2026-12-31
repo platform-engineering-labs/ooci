@@ -26,7 +26,7 @@ dns = ["opki/dns", "dep:tokio"]
 
 [dependencies]
 # The stores: a registry is read and written through this and nothing else.
-ostore = { git = "https://github.com/platform-engineering-labs/ostore", rev = "0d56995dff53087f91efae4742777773eb29826a" }
+ostore = { git = "https://github.com/platform-engineering-labs/ostore", tag = "v0.1.0" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # What a manifest or a blob is named by is the SHA-256 of its bytes.
