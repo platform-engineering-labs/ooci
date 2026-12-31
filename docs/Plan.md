@@ -1,7 +1,25 @@
 # Plan
 
-What ooci is to do, what is proposed for each part, and what is still to be decided. Nothing here
-is built. A proposal is marked **Proposed** until it is agreed, and then **Decided** with the day.
+What ooci is to do, what is proposed for each part, and what is still to be decided. A proposal
+is marked **Proposed** until it is agreed, and then **Decided** with the day.
+
+This is the record of the decisions and of how each was come to. The rules of what is built are
+in [Design.md](../Design.md), which is what another implementation follows.
+
+## Status
+
+Given 2026-12-31.
+
+- **Built:** names and references, digests, manifests and indexes, the OCI image layout, the
+  layout of the store, publishing from a layout, pulling into one within limits on how much
+  is fetched, the list of tags, and the object at the key `v2/`, which ostore holds as an
+  object that is named as a folder. A directory cannot hold it: what serves one answers
+  `/v2/` itself.
+- **Not built:**
+  - `referrers/sha256:<hex>`, and signing and verifying;
+  - packing layers from files, and the tar of a layout;
+  - adding a platform to the index of a tag;
+  - copying a blob that another image of the store has.
 
 ## What it is to do
 
@@ -80,7 +98,17 @@ reads from `s3://bucket/…` or from `https://registry.example/…`.
   - **What is not there is 404** where what serves the bucket may list it. Without that, S3
     answers 403 for a missing object, which a client does not take for missing.
   - A range of a blob is answered.
-- **Not shown:** anything published by ooci. The objects were copied out of a registry.
+- **Shown 2026-12-31 with what ooci publishes:** an index of two platforms published to a
+  bucket of S3 has each object under its key with its media type and its `Cache-Control`, the
+  object at `v2/` among them, is pulled back as the bytes it was, and is not sent again when
+  it is published again. A
+  directory that ooci publishes to has the files, and the media types, that the file server of
+  `spikes/static-store` served to the clients above: a test holds the two to be the same.
+- **Shown 2026-12-31 with what ooci published:** a real image of eighteen manifests,
+  published by ooci to the bucket from an OCI image layout, is pulled through the CDN by
+  Docker, podman, containerd, skopeo and crane, and by ooci itself over HTTPS, which gets
+  back the blobs it sent. With no object at `v2/`, publishing wrote it, and `/v2/` went from
+  404 to 200. A second tag was added to `tags/list`. `examples/ooci.rs` is what published.
 - The other layout, the OCI image layout (`index.json` and `blobs/sha256/<hex>`), is read by
   no client over HTTPS. It is what an image is written as on a filesystem: see building.
 

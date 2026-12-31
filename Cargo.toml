@@ -6,4 +6,26 @@ license = "Apache-2.0"
 description = "OCI images in object stores: publish, pull, sign and verify without a registry server"
 repository = "https://github.com/platform-engineering-labs/ooci"
 
+[features]
+# A registry in a directory and one in memory are always there. Nothing is
+# compiled for a store that is not asked for: each feature is ostore's.
+default = []
+# Pulling from a store that is served over HTTPS.
+https = ["ostore/https"]
+# A registry in an S3 bucket.
+s3 = ["ostore/s3"]
+# A registry in a bucket of Google Cloud Storage.
+gcs = ["ostore/gcs"]
+# A registry in a container of Azure Blob Storage.
+azure = ["ostore/azure"]
+
 [dependencies]
+# The stores: a registry is read and written through this and nothing else.
+ostore = { git = "https://github.com/platform-engineering-labs/ostore", rev = "77792102971cfb6a0c4ffad2a79c20928c307cdf" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# What a manifest or a blob is named by is the SHA-256 of its bytes.
+sha2 = "0.11.3"
+# The file an object is written to before it takes its name.
+tempfile = "3.27.0"
+thiserror = "2.0.21"
