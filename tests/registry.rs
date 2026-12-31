@@ -141,7 +141,7 @@ fn only_the_platforms_that_are_asked_for_are_pulled() {
     assert_eq!(pulled.size(&amd.digest).unwrap(), None);
 
     // a variant that is asked for is the variant that is taken
-    let v8 = "linux/arm64/v8".parse::<Platform>().unwrap();
+    let v8 = "linux/arm64/v9".parse::<Platform>().unwrap();
     for none in [vec![v8], vec![Platform::new("linux", "riscv64")], vec![]] {
         let other = fresh(&made.dir, "other");
         let error = registry
@@ -1077,4 +1077,77 @@ fn a_blob_that_is_sent_with_more_than_it_is_said_to_be_is_cut_off() {
     // none of it was taken: reading stopped at the first of it
     assert_eq!(*store.flooded.lock().unwrap(), 1);
     nothing_kept(&pulled, &layer.digest);
+}
+
+#[test]
+fn a_manifest_is_written_with_its_digest_beside_it() {
+    let (made, index, [arm, amd]) = multi();
+    let store = Watched::new();
+    let registry = Registry::new(Box::new(store.clone()));
+    let reference = r("acme.com/tools/app:2.0");
+    registry
+        .publish(&made.layout, Local::Named("app"), &reference)
+        .unwrap();
+    let said = |key: &str| store.inner.metadata(&k(key)).unwrap().unwrap();
+    let digest_of = |key: &str| {
+        let bytes = get(&store.inner, key);
+        [(
+            "docker-content-digest".to_string(),
+            Digest::of(&bytes).to_string(),
+        )]
+        .into()
+    };
+
+    // every manifest and index, under its tag and under its digest, says
+    // the digest of its bytes; a blob, the list of tags and what answers
+    // /v2/ say nothing
+    let tag = "v2/acme.com/tools/app/manifests/2.0";
+    let mut manifests = vec![tag.to_string()];
+    manifests.extend([&index, &arm, &amd].map(by_digest));
+    for key in keys(&store.inner) {
+        match manifests.contains(&key) {
+            true => assert_eq!(said(&key), digest_of(&key), "{key}"),
+            false => assert!(said(&key).is_empty(), "{key}"),
+        }
+    }
+    assert_eq!(said(tag)["docker-content-digest"], index.digest.to_string());
+    assert_eq!(ooci::DIGEST_METADATA, "docker-content-digest");
+
+    // a tag that is the same bytes and does not say their digest, as one
+    // that an earlier publish wrote, is written again; a manifest under its
+    // digest that is there is not
+    put(&store.inner, tag, &get(&store.inner, tag));
+    put(
+        &store.inner,
+        &by_digest(&arm),
+        &get(&store.inner, &by_digest(&arm)),
+    );
+    assert!(said(tag).is_empty());
+    store.forget();
+    registry
+        .publish(&made.layout, Local::Named("app"), &reference)
+        .unwrap();
+    assert_eq!(store.written(), [tag]);
+    assert_eq!(said(tag), digest_of(tag));
+    assert!(said(&by_digest(&arm)).is_empty());
+    // and then nothing is
+    store.forget();
+    registry
+        .publish(&made.layout, Local::Named("app"), &reference)
+        .unwrap();
+    assert_eq!(store.written(), Vec::<String>::new());
+
+    // a blob that is copied from another image says nothing either
+    let mut options = ooci::PublishOptions::default();
+    options.copy_from = vec![reference.name().clone()];
+    let other = r("acme.com/tools/other:2.0");
+    registry
+        .publish_with(&made.layout, Local::Named("app"), &other, &options)
+        .unwrap();
+    for key in keys(&store.inner) {
+        if key.starts_with("v2/acme.com/tools/other/") {
+            let manifest = key.contains("/manifests/");
+            assert_eq!(!said(&key).is_empty(), manifest, "{key}");
+        }
+    }
 }

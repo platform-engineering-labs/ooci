@@ -164,7 +164,7 @@ pub type Before = Box<dyn FnMut(&MemoryStore, &ObjectKey) + Send>;
 /// stops part of the way.
 #[derive(Default)]
 pub struct Watched {
-    pub inner: MemoryStore,
+    pub inner: Arc<MemoryStore>,
     /// The key of each write, in order.
     pub writes: Mutex<Vec<String>>,
     /// The key of each read, in order, and of each read from an offset as
@@ -179,6 +179,9 @@ pub struct Watched {
     pub flood: Mutex<Option<String>>,
     /// How many times more was offered after the end of that object.
     pub flooded: Mutex<u32>,
+    /// Each copy the store made, as the key it was made from and the key
+    /// it was made to.
+    pub copies: Mutex<Vec<(String, String)>>,
 }
 
 impl Watched {
@@ -243,6 +246,13 @@ impl Source for Watched {
     fn media_type(&self, key: &ObjectKey) -> ostore::Result<Option<String>> {
         self.inner.media_type(key)
     }
+
+    fn metadata(
+        &self,
+        key: &ObjectKey,
+    ) -> ostore::Result<Option<std::collections::BTreeMap<String, String>>> {
+        self.inner.metadata(key)
+    }
 }
 
 impl Store for Watched {
@@ -269,7 +279,12 @@ impl Store for Watched {
     }
 
     fn copy(&self, from: &ObjectKey, to: &ObjectKey) -> ostore::Result<bool> {
-        self.inner.copy(from, to)
+        let copied = self.inner.copy(from, to)?;
+        if copied {
+            let made = (from.to_string(), to.to_string());
+            self.copies.lock().unwrap().push(made);
+        }
+        Ok(copied)
     }
 
     fn delete(&self, key: &ObjectKey) -> ostore::Result<()> {

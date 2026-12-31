@@ -706,3 +706,672 @@ mod keys {
 
     vectors!("keys.json");
 }
+
+mod layers {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ooci::{Entry, write_layer};
+
+    /// One thing in a layer. `kind` is `directory`, `file`, `symlink` or
+    /// `hard-link`. A file has its contents as `contents_b64`, and is said
+    /// to be `size` bytes where that is not how many they are. A link has
+    /// its `target`. `mode` is a number, as are `uid` and `gid`, and
+    /// `mtime` is there where the entry has a time of its own.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Thing {
+        path: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contents_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    }
+
+    /// A case: the `entries` of a layer whose time is `mtime`, in the order
+    /// they are given in, and what the layer is: the `diff_id`, which is
+    /// the SHA-256 of the tar, and how many bytes the tar is. Or the code
+    /// of the error, where it is no layer.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Case {
+        name: String,
+        mtime: u64,
+        entries: Vec<Thing>,
+        /// `ok`, or the code of the error.
+        expect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tar_size: Option<u64>,
+    }
+
+    fn thing(kind: &str, path: &str) -> Thing {
+        Thing {
+            path: path.to_string(),
+            kind: kind.to_string(),
+            ..Thing::default()
+        }
+    }
+
+    fn dir(path: &str, mode: u32) -> Thing {
+        Thing {
+            mode: Some(mode),
+            ..thing("directory", path)
+        }
+    }
+
+    fn file(path: &str, mode: u32, contents: &[u8]) -> Thing {
+        Thing {
+            mode: Some(mode),
+            contents_b64: Some(STANDARD.encode(contents)),
+            ..thing("file", path)
+        }
+    }
+
+    fn link(kind: &str, path: &str, target: &str) -> Thing {
+        Thing {
+            target: Some(target.to_string()),
+            ..thing(kind, path)
+        }
+    }
+
+    fn owned(mut thing: Thing, uid: u32, gid: u32) -> Thing {
+        (thing.uid, thing.gid) = (Some(uid), Some(gid));
+        thing
+    }
+
+    /// What `entries` are as a layer: the digest of the tar and its size,
+    /// or the code of the error.
+    fn made(entries: &[Thing], mtime: u64) -> Result<(String, u64), String> {
+        let contents: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|thing| {
+                STANDARD
+                    .decode(thing.contents_b64.as_deref().unwrap_or(""))
+                    .unwrap()
+            })
+            .collect();
+        let mut given = Vec::new();
+        for (thing, contents) in entries.iter().zip(&contents) {
+            let mode = thing.mode.unwrap_or(0);
+            let target = thing.target.clone().unwrap_or_default();
+            let mut entry = match thing.kind.as_str() {
+                "directory" => Entry::directory(&thing.path, mode),
+                "file" => {
+                    let size = thing.size.unwrap_or(contents.len() as u64);
+                    Entry::file(&thing.path, mode, size, &contents[..])
+                }
+                "symlink" => Entry::symlink(&thing.path, target),
+                "hard-link" => Entry::hard_link(&thing.path, target),
+                other => panic!("{other:?} is no kind of entry"),
+            };
+            if thing.uid.is_some() || thing.gid.is_some() {
+                entry = entry.owner(thing.uid.unwrap_or(0), thing.gid.unwrap_or(0));
+            }
+            if let Some(mtime) = thing.mtime {
+                entry = entry.mtime(mtime);
+            }
+            given.push(entry);
+        }
+        let mut hasher = ooci::Hasher::new();
+        let mut counted = Counted(&mut hasher, 0);
+        match write_layer(given, mtime, &mut counted) {
+            Ok(()) => {
+                let size = counted.1;
+                Ok((hasher.finish().to_string(), size))
+            }
+            Err(error) => Err(error.code().to_string()),
+        }
+    }
+
+    struct Counted<'a>(&'a mut ooci::Hasher, u64);
+
+    impl std::io::Write for Counted<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            self.1 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The cases. What a layer is, its `diff_id`, is worked out here from
+    /// the entries: it is the one thing that cannot be written by hand, and
+    /// what holds it to being a tar that others read is in the tests of
+    /// layers, which read one back with another reader.
+    fn cases() -> Vec<Case> {
+        let mut cases = Vec::new();
+        let mut case = |name: &str, mtime: u64, entries: Vec<Thing>, expect: &str| {
+            let (diff_id, tar_size) = match made(&entries, mtime) {
+                Ok((diff_id, size)) => (Some(diff_id), Some(size)),
+                Err(_) => (None, None),
+            };
+            cases.push(Case {
+                name: name.to_string(),
+                mtime,
+                entries,
+                expect: expect.to_string(),
+                diff_id,
+                tar_size,
+            });
+        };
+        let long = "opt/a-directory-with-a-name-that-is-long/and-another-that-is-long-as-well/and-a-third/a-file-whose-path-is-over-a-hundred-bytes";
+        let part = "a-part-of-thirty-two-bytes-in-it";
+        let very_long = format!("deep/{}/file", [part; 9].join("/"));
+        let hundred = format!("{}/{}", "d".repeat(49), "f".repeat(50));
+        let ok = "ok";
+
+        case("nothing", 0, vec![], ok);
+        case("a-file", 0, vec![file("hello", 0o644, b"hello\n")], ok);
+        case("an-empty-file", 0, vec![file("empty", 0o644, b"")], ok);
+        case(
+            "a-file-of-a-block",
+            0,
+            vec![file("block", 0o644, &[7; 512])],
+            ok,
+        );
+        case(
+            "a-file-of-a-block-and-a-byte",
+            0,
+            vec![file("more", 0o644, &[7; 513])],
+            ok,
+        );
+        case("a-directory", 0, vec![dir("var/empty", 0o700)], ok);
+        case(
+            "a-directory-that-is-not-given",
+            0,
+            vec![file("usr/bin/app", 0o755, b"app")],
+            ok,
+        );
+        case(
+            "the-time-of-the-layer",
+            1_700_000_000,
+            vec![file("usr/bin/app", 0o755, b"app")],
+            ok,
+        );
+        let mut timed = file("usr/bin/app", 0o755, b"app");
+        timed.mtime = Some(1_600_000_000);
+        case("a-time-of-its-own", 1_700_000_000, vec![timed], ok);
+        case(
+            "an-owner",
+            0,
+            vec![owned(file("srv/data", 0o640, b"data"), 1000, 100)],
+            ok,
+        );
+        // more than seven octal digits hold: in an extended header
+        case(
+            "an-owner-of-a-large-number",
+            0,
+            vec![owned(
+                file("srv/data", 0o640, b"data"),
+                2_097_152,
+                4_294_967_295,
+            )],
+            ok,
+        );
+        case(
+            "the-largest-owner-a-header-holds",
+            0,
+            vec![owned(
+                file("srv/data", 0o640, b"data"),
+                2_097_151,
+                2_097_151,
+            )],
+            ok,
+        );
+        case(
+            "setuid-setgid-and-sticky",
+            0,
+            vec![file("usr/bin/su", 0o6755, b"su"), dir("tmp", 0o1777)],
+            ok,
+        );
+        case(
+            "a-symlink",
+            0,
+            vec![link("symlink", "usr/bin/sh", "app")],
+            ok,
+        );
+        case(
+            "a-symlink-to-anywhere",
+            0,
+            vec![link("symlink", "etc/dangling", "/nowhere/../at all")],
+            ok,
+        );
+        case(
+            "a-symlink-to-a-long-target",
+            0,
+            vec![link("symlink", "l", long)],
+            ok,
+        );
+        case(
+            "a-hard-link",
+            0,
+            vec![
+                owned(file("usr/bin/app", 0o755, b"app"), 5, 6),
+                link("hard-link", "usr/bin/app2", "usr/bin/app"),
+            ],
+            ok,
+        );
+        case(
+            "a-hard-link-to-a-long-path",
+            0,
+            vec![file(long, 0o644, b"x"), link("hard-link", "zz", long)],
+            ok,
+        );
+        case(
+            "a-path-of-a-hundred-bytes",
+            0,
+            vec![file(&hundred, 0o644, b"x")],
+            ok,
+        );
+        case(
+            "a-path-of-a-hundred-and-one-bytes",
+            0,
+            vec![file(&format!("{hundred}f"), 0o644, b"x")],
+            ok,
+        );
+        case(
+            "a-directory-of-a-hundred-bytes-with-its-slash",
+            0,
+            vec![dir(&"d".repeat(99), 0o755)],
+            ok,
+        );
+        case(
+            "a-directory-of-a-hundred-and-one-bytes-with-its-slash",
+            0,
+            vec![dir(&"d".repeat(100), 0o755)],
+            ok,
+        );
+        case("a-long-path", 0, vec![file(long, 0o644, &[1; 513])], ok);
+        case(
+            "a-path-of-more-than-255-bytes",
+            0,
+            vec![file(&very_long, 0o644, &[2; 512])],
+            ok,
+        );
+        case(
+            "a-path-that-is-not-ascii",
+            0,
+            vec![file("caf\u{e9}/\u{65e5}\u{672c}.txt", 0o600, b"not ASCII")],
+            ok,
+        );
+        // in the order of their paths as bytes, whatever order they are in
+        let several = vec![
+            file("a/b", 0o644, b"x"),
+            file("a-b", 0o644, b"sorts between a and a/b"),
+            dir("a", 0o750),
+            file("B", 0o644, b"upper case is before lower"),
+            link("symlink", "a/c", "b"),
+        ];
+        let mut reversed = several.clone();
+        reversed.reverse();
+        case("several-in-one-order", 0, several, ok);
+        case("several-in-another-order", 0, reversed, ok);
+
+        // what is no layer
+        let bad = "invalid-entry";
+        for (name, path) in [
+            ("an-empty-path", ""),
+            ("a-path-from-the-root", "/etc/passwd"),
+            ("a-path-that-ends-with-a-slash", "etc/"),
+            ("an-empty-part", "etc//passwd"),
+            ("a-part-that-is-a-dot", "etc/./passwd"),
+            ("a-part-that-is-two-dots", "etc/../passwd"),
+            ("a-whiteout", "etc/.wh.passwd"),
+            ("an-opaque-whiteout", "etc/.wh..wh..opq"),
+        ] {
+            case(name, 0, vec![file(path, 0o644, b"x")], bad);
+        }
+        case(
+            "a-mode-of-more-than-twelve-bits",
+            0,
+            vec![file("a", 0o100644, b"x")],
+            bad,
+        );
+        case(
+            "a-symlink-to-nothing",
+            0,
+            vec![link("symlink", "a", "")],
+            bad,
+        );
+        case(
+            "a-path-twice",
+            0,
+            vec![file("a", 0o644, b"x"), dir("a", 0o755)],
+            "duplicate-entry",
+        );
+        case(
+            "in-a-file",
+            0,
+            vec![file("a", 0o644, b"x"), file("a/b", 0o644, b"x")],
+            "not-a-directory",
+        );
+        case(
+            "in-a-symlink",
+            0,
+            vec![link("symlink", "a", "b"), file("a/b", 0o644, b"x")],
+            "not-a-directory",
+        );
+        let hard = "invalid-hard-link";
+        case(
+            "a-hard-link-to-nothing",
+            0,
+            vec![link("hard-link", "b", "a")],
+            hard,
+        );
+        case(
+            "a-hard-link-to-what-is-after-it",
+            0,
+            vec![file("b", 0o644, b"x"), link("hard-link", "a", "b")],
+            hard,
+        );
+        case(
+            "a-hard-link-to-a-directory",
+            0,
+            vec![dir("a", 0o755), link("hard-link", "b", "a")],
+            hard,
+        );
+        case(
+            "a-hard-link-to-a-hard-link",
+            0,
+            vec![
+                file("a", 0o644, b"x"),
+                link("hard-link", "b", "a"),
+                link("hard-link", "c", "b"),
+            ],
+            hard,
+        );
+        let mut short = file("a", 0o644, b"four");
+        short.size = Some(5);
+        case(
+            "a-file-of-fewer-bytes-than-it-says",
+            0,
+            vec![short.clone()],
+            "size-mismatch",
+        );
+        short.size = Some(3);
+        case(
+            "a-file-of-more-bytes-than-it-says",
+            0,
+            vec![short],
+            "size-mismatch",
+        );
+        cases
+    }
+
+    fn run(cases: &[Case]) {
+        unique(cases.iter().map(|case| case.name.as_str()).collect());
+        for case in cases {
+            match made(&case.entries, case.mtime) {
+                Ok((diff_id, size)) => {
+                    assert_eq!(case.expect, "ok", "{}", case.name);
+                    assert_eq!(Some(diff_id), case.diff_id, "{}", case.name);
+                    assert_eq!(Some(size), case.tar_size, "{}", case.name);
+                    assert_eq!(size % 512, 0, "{}", case.name);
+                }
+                Err(code) => {
+                    assert_eq!(case.expect, code, "{}", case.name);
+                    assert_eq!(
+                        (&case.diff_id, &case.tar_size),
+                        (&None, &None),
+                        "{}",
+                        case.name
+                    );
+                }
+            }
+        }
+        // the same entries in another order are the same layer
+        let of = |name: &str| {
+            cases
+                .iter()
+                .find(|case| case.name == name)
+                .unwrap()
+                .diff_id
+                .clone()
+        };
+        assert_eq!(of("several-in-one-order"), of("several-in-another-order"));
+        assert_ne!(of("the-time-of-the-layer"), of("a-time-of-its-own"));
+    }
+
+    /// A layer of nothing is two blocks of zeros, which is a digest that
+    /// does not come from here.
+    #[test]
+    fn a_layer_of_nothing_is_the_digest_everybody_has_for_it() {
+        let nothing = cases()
+            .into_iter()
+            .find(|case| case.name == "nothing")
+            .unwrap();
+        assert_eq!(nothing.tar_size, Some(1024));
+        assert_eq!(
+            nothing.diff_id.as_deref(),
+            Some("sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef")
+        );
+    }
+
+    vectors!("layers.json");
+}
+
+mod platforms {
+    use super::*;
+    use ooci::Platform;
+
+    /// A platform as an index or a configuration has one.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Written {
+        os: String,
+        architecture: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<String>,
+    }
+
+    impl Written {
+        fn platform(&self) -> Platform {
+            let platform = Platform::new(&self.os, &self.architecture);
+            match &self.variant {
+                Some(variant) => platform.variant(variant),
+                None => platform,
+            }
+        }
+    }
+
+    /// A case of one of three kinds. `parse`: whether `text` names a
+    /// platform, and what it is `written` back as. `normal`: the `platform`
+    /// and its `normal` form. `matches`: whether the platform `has` is one
+    /// that is asked for as `wanted`, and whether the two are the `same`.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Case {
+        name: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        written: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<Written>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<Written>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wanted: Option<Written>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has: Option<Written>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matches: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        same: Option<bool>,
+        /// `ok`, or the code of the error.
+        expect: String,
+    }
+
+    fn w(text: &str) -> Written {
+        let mut parts = text.split('/');
+        Written {
+            os: parts.next().unwrap().to_string(),
+            architecture: parts.next().unwrap().to_string(),
+            variant: parts.next().map(str::to_string),
+        }
+    }
+
+    /// The cases, with what is expected of each written out by hand.
+    fn cases() -> Vec<Case> {
+        let parse = |text: &str, written: &str| Case {
+            name: format!("parse-{}", text.replace('/', "-")),
+            kind: "parse".to_string(),
+            text: Some(text.to_string()),
+            written: Some(written.to_string()),
+            expect: "ok".to_string(),
+            ..Case::default()
+        };
+        let bad = |name: &str, text: &str| Case {
+            name: format!("parse-{name}"),
+            kind: "parse".to_string(),
+            text: Some(text.to_string()),
+            expect: "invalid-platform".to_string(),
+            ..Case::default()
+        };
+        let normal = |platform: &str, normal: &str| Case {
+            name: format!("normal-{}", platform.replace('/', "-")),
+            kind: "normal".to_string(),
+            platform: Some(w(platform)),
+            normal: Some(w(normal)),
+            expect: "ok".to_string(),
+            ..Case::default()
+        };
+        let matches = |wanted: &str, has: &str, matches: bool, same: bool| Case {
+            name: format!("{}-and-{}", wanted.replace('/', "-"), has.replace('/', "-")),
+            kind: "matches".to_string(),
+            wanted: Some(w(wanted)),
+            has: Some(w(has)),
+            matches: Some(matches),
+            same: Some(same),
+            expect: "ok".to_string(),
+            ..Case::default()
+        };
+        vec![
+            // what is read is written back in its normal form
+            parse("linux/arm64", "linux/arm64"),
+            parse("linux/amd64", "linux/amd64"),
+            parse("linux/arm64/v8", "linux/arm64"),
+            parse("linux/arm64/8", "linux/arm64"),
+            parse("linux/arm64/v9", "linux/arm64/v9"),
+            parse("linux/aarch64", "linux/arm64"),
+            parse("linux/aarch64/v8", "linux/arm64"),
+            parse("linux/x86_64", "linux/amd64"),
+            parse("linux/x86-64", "linux/amd64"),
+            parse("linux/amd64/v1", "linux/amd64"),
+            parse("linux/amd64/v2", "linux/amd64/v2"),
+            parse("linux/x86_64/v3", "linux/amd64/v3"),
+            parse("linux/arm", "linux/arm/v7"),
+            parse("linux/arm/v7", "linux/arm/v7"),
+            parse("linux/arm/7", "linux/arm/v7"),
+            parse("linux/arm/v6", "linux/arm/v6"),
+            parse("linux/arm/6", "linux/arm/v6"),
+            parse("linux/arm/5", "linux/arm/v5"),
+            parse("linux/arm/8", "linux/arm/v8"),
+            parse("linux/armhf", "linux/arm/v7"),
+            parse("linux/armel", "linux/arm/v6"),
+            parse("linux/i386", "linux/386"),
+            parse("linux/386", "linux/386"),
+            parse("Linux/ARM64", "linux/arm64"),
+            parse("LINUX/AArch64/V8", "linux/arm64"),
+            parse("macos/arm64", "darwin/arm64"),
+            parse("darwin/arm64", "darwin/arm64"),
+            parse("windows/amd64", "windows/amd64"),
+            parse("linux/riscv64", "linux/riscv64"),
+            parse("linux/ppc64le", "linux/ppc64le"),
+            parse("linux/s390x", "linux/s390x"),
+            parse("linux/mips64le/softfloat", "linux/mips64le/softfloat"),
+            parse("wasip1/wasm", "wasip1/wasm"),
+            bad("empty", ""),
+            bad("one-part", "linux"),
+            bad("four-parts", "linux/arm64/v8/x"),
+            bad("an-empty-architecture", "linux/"),
+            bad("an-empty-os", "/arm64"),
+            bad("an-empty-variant", "linux/arm64/"),
+            bad("a-space", "linux/arm 64"),
+            bad("not-ascii", "linux/arm\u{e9}"),
+            // what is written in an index or a configuration, and its
+            // normal form
+            normal("linux/arm64/v8", "linux/arm64"),
+            normal("linux/aarch64", "linux/arm64"),
+            normal("linux/arm", "linux/arm/v7"),
+            normal("linux/armhf", "linux/arm/v7"),
+            normal("linux/armel/v7", "linux/arm/v6"),
+            normal("linux/amd64/v1", "linux/amd64"),
+            normal("linux/x86_64/v1", "linux/amd64"),
+            normal("linux/amd64/V1", "linux/amd64"),
+            normal("Linux/AMD64", "linux/amd64"),
+            normal("linux/arm64/v9", "linux/arm64/v9"),
+            normal("linux/riscv64/v8", "linux/riscv64/v8"),
+            // whether what an index has is what is asked for: the same os
+            // and architecture, and the same variant where what is asked
+            // for has one, each in its normal form
+            matches("linux/arm64", "linux/arm64", true, true),
+            matches("linux/arm64", "linux/arm64/v8", true, true),
+            matches("linux/arm64/v8", "linux/arm64", true, true),
+            matches("linux/aarch64", "linux/arm64/v8", true, true),
+            matches("linux/arm64", "linux/arm64/v9", true, false),
+            matches("linux/arm64/v9", "linux/arm64", false, false),
+            matches("linux/arm64/v9", "linux/arm64/v8", false, false),
+            matches("linux/arm", "linux/arm/v7", true, true),
+            matches("linux/arm/v7", "linux/arm", true, true),
+            matches("linux/arm", "linux/arm/v6", false, false),
+            matches("linux/arm/v6", "linux/arm", false, false),
+            matches("linux/amd64", "linux/amd64/v1", true, true),
+            matches("linux/amd64/v1", "linux/amd64", true, true),
+            matches("linux/amd64", "linux/amd64/v3", true, false),
+            matches("linux/amd64/v3", "linux/amd64", false, false),
+            matches("linux/x86_64", "linux/amd64", true, true),
+            matches("linux/amd64", "linux/arm64", false, false),
+            matches("linux/arm64", "darwin/arm64", false, false),
+            matches("macos/arm64", "darwin/arm64", true, true),
+            matches("linux/arm", "linux/arm64", false, false),
+        ]
+    }
+
+    fn run(cases: &[Case]) {
+        unique(cases.iter().map(|case| case.name.as_str()).collect());
+        for case in cases {
+            let name = &case.name;
+            match case.kind.as_str() {
+                "parse" => match case.text.as_deref().unwrap().parse::<Platform>() {
+                    Ok(platform) => {
+                        assert_eq!(case.expect, "ok", "{name}");
+                        assert_eq!(Some(platform.to_string()), case.written, "{name}");
+                        // what is written back is read as the same
+                        let again: Platform = platform.to_string().parse().unwrap();
+                        assert_eq!(again, platform, "{name}");
+                    }
+                    Err(error) => assert_eq!(case.expect, error.code(), "{name}"),
+                },
+                "normal" => {
+                    let platform = case.platform.as_ref().unwrap().platform();
+                    let normal = case.normal.as_ref().unwrap().platform();
+                    assert_eq!(platform.normalized(), normal, "{name}");
+                    assert_eq!(normal.normalized(), normal, "{name}");
+                }
+                "matches" => {
+                    let wanted = case.wanted.as_ref().unwrap().platform();
+                    let has = case.has.as_ref().unwrap().platform();
+                    assert_eq!(Some(wanted.matches(&has)), case.matches, "{name}");
+                    assert_eq!(Some(wanted.same(&has)), case.same, "{name}");
+                    assert_eq!(Some(has.same(&wanted)), case.same, "{name}");
+                }
+                other => panic!("{name}: {other:?} is no kind of case"),
+            }
+        }
+    }
+
+    vectors!("platforms.json");
+}

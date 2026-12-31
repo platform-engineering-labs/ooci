@@ -510,6 +510,17 @@ impl Staged {
     }
 }
 
+impl Staged {
+    /// Give the file the name of the blob it is, whatever that is: its
+    /// digest is the one that was worked out as it was written. Gives the
+    /// digest and the size.
+    pub(crate) fn finish(mut self) -> Result<(Digest, u64)> {
+        let digest = std::mem::take(&mut self.hasher).finish();
+        persist(self.file, &self.dir.join(digest.hex()))?;
+        Ok((digest, self.written))
+    }
+}
+
 impl Write for Staged {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let after = self.written.saturating_add(bytes.len() as u64);
@@ -549,6 +560,14 @@ impl crate::sign::Content for Layout {
     }
 
     fn envelope(&self, blob: &Descriptor) -> Result<Vec<u8>> {
+        self.small_blob(blob)
+    }
+}
+
+impl Layout {
+    /// The blob that `blob` names, which is no larger than a manifest may
+    /// be, checked against its digest and its size.
+    pub(crate) fn small_blob(&self, blob: &Descriptor) -> Result<Vec<u8>> {
         let path = self.blob_path(&blob.digest);
         let what = path.display().to_string();
         match self.size(&blob.digest)? {

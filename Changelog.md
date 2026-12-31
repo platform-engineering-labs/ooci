@@ -46,6 +46,36 @@ the version is 0.x, a minor release may change the API.
   - `verify_envelope` is the rule for one envelope, which the vectors in
     `testdata/vectors/envelopes.json` hold another implementation to.
   - The stock `notation` verifies what is signed, and what `notation` signed is verified.
+- **Building:** an image is made from files, with no container runtime and no root.
+  - `Layout::add_layer` makes a layer of `Entry`s: directories, files, symbolic links and hard
+    links, each with the mode, the owner and the time the caller says. The tar is the same
+    bytes for the same entries, and `write_layer` writes it to anything. `Entry::from_directory`
+    makes entries of a directory on disk.
+  - `Owners` says which number a user or a group of an image is, from its `/etc/passwd` and
+    `/etc/group`, and `Layout::read_file` reads a file out of an image's layers.
+  - `ImageBuilder` makes an image for one platform from layers and an `ImageConfig`, on a
+    base image or on none, and `Layout::add_index` an index of several.
+  - `Layout::save` writes a layout as a tar for `docker load`, `podman load` and Apple's
+    `container image load`, and `Layout::load` reads one.
+- **An index is written in one way:** `Layout::add_index` lists manifests in the order of
+  their platforms, as `Registry::add_platform` does, so an index that is made in one go and
+  one that is put together a platform at a time are one digest.
+- **A tar for `docker load`:** `Layout::save_with` and `SaveOptions::docker` say which
+  platform of an index Docker's own loader is to load.
+- **Adding a platform to a tag:** `Registry::add_platform` publishes one platform's image and
+  adds it to the index the tag is, on a condition, so that runners that each build one
+  platform do not undo each other.
+- **A manifest is written with its digest beside it:** every manifest and index, under a tag
+  and under its digest, and every list of what refers to an image, has the metadata
+  `docker-content-digest`, which what serves a bucket can send as the header
+  `Docker-Content-Digest` for a client that asks for it, as Apple's `container` does. A tag
+  that lacks it is written again when its image is published again.
+- **Platforms have a normal form,** which is containerd's: `arm64` and `arm64/v8` are one
+  platform, `arm` is `arm/v7`, `amd64/v1` is `amd64`, and `aarch64` and `x86_64` are read as
+  `arm64` and `amd64`. Platforms are compared in it, and written in it into a new index and a
+  new configuration. `Platform::normalized` and `Platform::same`.
+- **Copying blobs in a store:** with `PublishOptions::copy_from`, a blob that another image
+  of the store has is copied there and not sent.
 - **Stores** behind features, as ostore has them: `https` to pull from, and `s3`, `gcs` and
   `azure` to publish to and pull from. A directory and memory are always there.
 - **Errors** have codes, listed in `Design.md`.

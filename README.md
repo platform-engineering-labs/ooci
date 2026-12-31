@@ -24,6 +24,16 @@ in [testdata/vectors](testdata/vectors). What is decided and not built yet is in
 - **Pulling** an image from a store into a layout, whole or for chosen platforms, with every
   manifest and blob checked against its digest and its size, and within limits on how much
   an image may make a pull fetch.
+- **Building an image from files,** with no container runtime and no root: a layer from
+  entries, each a path with its mode and its owner as the caller says them; an image from
+  layers and a configuration, on a base image or on none; an index of several platforms; and
+  a layout as a tar for `docker load`, `podman load` and Apple's `container image load`. The
+  same entries are the same bytes, whoever builds and when.
+- **Adding a platform to a tag,** for where each platform is built by a runner of its own:
+  two runners at once do not undo each other. `arm64` and `arm64/v8` are one platform, as
+  containerd has it.
+- **Blobs that another image of the store has are copied there** when an image is published,
+  and are not sent.
 - **Signing and verifying.** A signature is a Notary Project signature, made with an
   [opki](https://github.com/platform-engineering-labs/opki) signer and kept beside the image,
   so the stock `notation` verifies it. Who may sign an image is its publisher: an image is
@@ -33,8 +43,8 @@ in [testdata/vectors](testdata/vectors). What is decided and not built yet is in
 - **Stores:** a directory and memory always; S3, Google Cloud Storage and Azure Blob Storage
   to publish to and pull from, and HTTPS to pull from, each behind a feature.
 
-Not built yet: packing layers from files, adding a platform to an index that is published,
-and copying blobs between images inside a store.
+Not built yet: a timestamp of a timestamping authority for signatures, whiteouts in layers
+that are made, and layers compressed with zstd.
 
 ## Stores
 
@@ -89,6 +99,70 @@ fn main() -> ooci::Result<()> {
     Ok(())
 }
 ```
+
+### Building
+
+```rust
+use ooci::{Entry, ImageBuilder, ImageConfig, LayerOptions, Layout, Local, Owners, Platform, Registry};
+
+fn main() -> ooci::Result<()> {
+    let layout = Layout::create("build/app")?;
+
+    // a layer from entries: what is said here is what the layer says, and nothing is
+    // asked of a disk. A file is read when the layer is written, and is not held in memory.
+    let app = std::fs::File::open("target/release/app")?;
+    let size = app.metadata()?.len();
+    let passwd = b"root:x:0:0::/root:/bin/sh\napp:x:1000:1000::/srv:/bin/false\n";
+    let owners = Owners::new(Some(passwd), None)?;
+    let entries = vec![
+        Entry::file("usr/bin/app", 0o755, size, app),
+        Entry::file("etc/passwd", 0o644, passwd.len() as u64, &passwd[..]),
+        Entry::directory("srv", 0o750).owner(owners.uid("app")?, 0),
+        Entry::symlink("usr/bin/run", "app"),
+    ];
+    let layer = layout.add_layer(entries, &LayerOptions::default())?;
+
+    // an image for each platform, and an index of them
+    let mut config = ImageConfig::default();
+    config.entrypoint = Some(vec!["/usr/bin/app".to_string()]);
+    let arm64 = ImageBuilder::new(Platform::new("linux", "arm64"))
+        .layer(layer)
+        .config(config)
+        .build(&layout)?;
+    let index = layout.add_index(&[arm64 /* , amd64 */])?;
+    layout.set_ref("app", &index)?;
+
+    // published once, or as a tar for whatever runs images
+    let registry = Registry::open("s3://my-bucket/registry")?;
+    registry.publish(&layout, Local::Named("app"), &"acme.com/tools/app:1.2.0".parse()?)?;
+    layout.save(Some(Local::Named("app")), &mut std::fs::File::create("app.tar")?)?;
+    Ok(())
+}
+```
+
+- **On a base image:** `ImageBuilder::base` takes an image of the same layout, which may have
+  been pulled into it. Its layers and its history come first, and its configuration is what
+  the new one begins from. `Owners::of_image` reads its `/etc/passwd` and `/etc/group`.
+- **From a directory:** `Entry::from_directory` makes entries of what a directory on disk
+  has, with the owner the caller gives.
+- **Where each platform is built by a runner of its own,** each calls
+  `Registry::add_platform` with its image and the tag, and the tag ends up as an index of
+  all of them. **Sign the tag when the last platform is in:** each one that is added makes a
+  new index, and a signature of the index the tag was before is not a signature of it.
+- **A blob that another image of the store has** is copied by the store and not sent, where
+  `PublishOptions::copy_from` names that image.
+
+- **A saved tar is an OCI image layout,** which Apple's `container image load` and
+  `podman load` take, with one image or an index of several platforms. `docker load`, with
+  Docker's classic image store, takes one image for one platform, and reads a list of its
+  own: a tar of one image has it, and a tar of an index has it for the platform that
+  `SaveOptions::docker` says. Without it Docker refuses the tar of an index.
+- **An index is the same bytes however it is made:** `Layout::add_index` on one machine, and
+  `Registry::add_platform` from several runners in any order, give one digest for the same
+  manifests.
+
+`examples/ooci.rs` does all of this from a command line: `build`, `index`, `add-platform`,
+`save`, `publish`, `pull`, `sign` and `verify`.
 
 ### Signing and verifying
 
@@ -156,6 +230,27 @@ it must do four things:
 - **Answer 404 for an object that is not there.** S3 answers 403 unless what reads the bucket
   may list it.
 - **Compress nothing on the way.** Turn compression off for the distribution or the server.
+
+And one thing more, which is optional: **answer a manifest with the header
+`Docker-Content-Digest`.** Docker, podman, containerd, skopeo and crane do without it. Apple's
+`container` refuses a registry that does not send it. A bucket cannot send that header, but
+ooci writes every manifest with its digest as the metadata `docker-content-digest`, and a
+bucket sends an object's metadata back as a header of its own:
+
+| Store | The header it sends |
+|---|---|
+| S3 | `x-amz-meta-docker-content-digest` |
+| Google Cloud Storage | `x-goog-meta-docker-content-digest` |
+| Azure Blob Storage | `x-ms-meta-docker_content_digest` |
+
+So one rule in what serves the bucket makes the header a client asks for. In a CDN in front of
+S3: where a response has the header `x-amz-meta-docker-content-digest`, send its value as
+`Docker-Content-Digest` as well. The rule names the bucket's own header, so it is specific to
+what is behind it. Only the one for S3 has been shown, with Apple's `container` pulling and
+running an image that ooci published; the other two have not been tried. A store that an
+earlier ooci published to has tags without the metadata: publishing an image again writes its
+tag again with it, and a manifest under its digest is put right by deleting it and publishing
+again.
 
 ## Development
 

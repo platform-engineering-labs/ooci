@@ -74,13 +74,68 @@ impl Platform {
         self
     }
 
-    /// Whether `other` is this platform: the same operating system and
-    /// processor, and the same variant where this one says a variant. The
-    /// version of the operating system is not looked at.
+    /// The platform as it is written in its normal form, which is the one
+    /// containerd has, so that two ways of writing one platform are one:
+    ///
+    /// - the operating system and the processor in lower case, and `macos`
+    ///   as `darwin`;
+    /// - `aarch64` as `arm64`, and `arm64` of the variant `v8` or `8` with
+    ///   no variant;
+    /// - `x86_64` and `x86-64` as `amd64`, and `amd64` of the variant `v1`
+    ///   with no variant;
+    /// - `i386` as `386`;
+    /// - `armhf` as `arm` of the variant `v7`, `armel` as `arm` of `v6`,
+    ///   and `arm` with no variant as `v7`; a variant of `arm` that is
+    ///   written `5`, `6`, `7` or `8` as `v5`, `v6`, `v7` or `v8`.
+    ///
+    /// Anything else is as it was written. The version of the operating
+    /// system is kept.
+    pub fn normalized(&self) -> Platform {
+        let os = match self.os.to_ascii_lowercase().as_str() {
+            "macos" => "darwin".to_string(),
+            other => other.to_string(),
+        };
+        let architecture = self.architecture.to_ascii_lowercase();
+        let variant = self.variant.as_deref().map(str::to_ascii_lowercase);
+        let variant = variant.as_deref();
+        let (architecture, variant): (&str, Option<&str>) = match (architecture.as_str(), variant) {
+            ("i386", variant) => ("386", variant),
+            ("x86_64" | "x86-64" | "amd64", Some("v1")) => ("amd64", None),
+            ("x86_64" | "x86-64" | "amd64", variant) => ("amd64", variant),
+            ("aarch64" | "arm64", Some("v8" | "8")) => ("arm64", None),
+            ("aarch64" | "arm64", variant) => ("arm64", variant),
+            ("armhf", _) => ("arm", Some("v7")),
+            ("armel", _) => ("arm", Some("v6")),
+            ("arm", None | Some("7")) => ("arm", Some("v7")),
+            ("arm", Some("5")) => ("arm", Some("v5")),
+            ("arm", Some("6")) => ("arm", Some("v6")),
+            ("arm", Some("8")) => ("arm", Some("v8")),
+            (other, variant) => (other, variant),
+        };
+        Platform {
+            os,
+            architecture: architecture.to_string(),
+            variant: variant.map(str::to_string),
+            os_version: self.os_version.clone(),
+        }
+    }
+
+    /// Whether `other` is this platform, each taken in its normal form: the
+    /// same operating system and processor, and the same variant where this
+    /// one has a variant. The version of the operating system is not looked
+    /// at.
     pub fn matches(&self, other: &Platform) -> bool {
-        self.os == other.os
-            && self.architecture == other.architecture
-            && (self.variant.is_none() || self.variant == other.variant)
+        let (wanted, has) = (self.normalized(), other.normalized());
+        wanted.os == has.os
+            && wanted.architecture == has.architecture
+            && (wanted.variant.is_none() || wanted.variant == has.variant)
+    }
+
+    /// Whether `other` is the same platform as this, each taken in its
+    /// normal form: the same operating system, processor and variant.
+    pub fn same(&self, other: &Platform) -> bool {
+        let (a, b) = (self.normalized(), other.normalized());
+        a.os == b.os && a.architecture == b.architecture && a.variant == b.variant
     }
 }
 
@@ -98,7 +153,8 @@ impl FromStr for Platform {
     type Err = Error;
 
     /// `os/architecture` or `os/architecture/variant`, each part of letters,
-    /// digits, `.`, `_` and `-`.
+    /// digits, `.`, `_` and `-`. What is read is given in its normal form,
+    /// [`Platform::normalized`]: `linux/aarch64` is `linux/arm64`.
     fn from_str(text: &str) -> Result<Platform> {
         let part = |part: &&str| {
             !part.is_empty()
@@ -108,9 +164,13 @@ impl FromStr for Platform {
         };
         let parts: Vec<&str> = text.split('/').collect();
         match parts[..] {
-            [os, architecture] if parts.iter().all(part) => Ok(Platform::new(os, architecture)),
+            [os, architecture] if parts.iter().all(part) => {
+                Ok(Platform::new(os, architecture).normalized())
+            }
             [os, architecture, variant] if parts.iter().all(part) => {
-                Ok(Platform::new(os, architecture).variant(variant))
+                Ok(Platform::new(os, architecture)
+                    .variant(variant)
+                    .normalized())
             }
             _ => Err(Error::InvalidPlatform(text.to_string())),
         }

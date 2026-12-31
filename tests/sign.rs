@@ -241,6 +241,57 @@ fn an_image_is_signed_and_verified() {
             .is_empty()
     );
 
+    // the signature's manifest, the list and the tag each say the digest of
+    // their own bytes beside them, and the blobs say nothing
+    for key in &added {
+        let said = p.store.metadata(&k(key)).unwrap().unwrap();
+        match key.contains("/blobs/") {
+            true => assert!(said.is_empty(), "{key}"),
+            false => {
+                let digest = Digest::of(&get(&*p.store, key)).to_string();
+                assert_eq!(said.get("docker-content-digest"), Some(&digest), "{key}");
+            }
+        }
+    }
+    // a list and a tag that do not say it, as an earlier signing wrote
+    // them, are written again when the image is signed again
+    for key in [
+        referrers_key(name, &p.image.digest),
+        referrers_tag_key(name, &p.image.digest),
+    ] {
+        put(&*p.store, &key, &get(&*p.store, &key));
+        assert!(p.store.metadata(&k(&key)).unwrap().unwrap().is_empty());
+    }
+    p.registry
+        .publish_with(
+            &p.made.layout,
+            Local::Named("app"),
+            &p.reference,
+            &PublishOptions::default(),
+        )
+        .unwrap();
+    let again = Layout::create(p.made.dir.path().join("with-signature")).unwrap();
+    let mut with = PullOptions::default();
+    with.referrers = true;
+    p.registry.pull_with(&p.reference, &again, &with).unwrap();
+    let mut send = PublishOptions::default();
+    send.referrers = true;
+    p.registry
+        .publish_with(&again, Local::Digest(&p.image.digest), &p.reference, &send)
+        .unwrap();
+    for key in [
+        referrers_key(name, &p.image.digest),
+        referrers_tag_key(name, &p.image.digest),
+    ] {
+        let said = p.store.metadata(&k(&key)).unwrap().unwrap();
+        let digest = Digest::of(&get(&*p.store, &key)).to_string();
+        assert_eq!(said.get("docker-content-digest"), Some(&digest), "{key}");
+    }
+    assert_eq!(
+        p.registry.referrers(name, &p.image.digest).unwrap().len(),
+        1
+    );
+
     // the envelope, as it is written
     let envelope = get(&*p.store, &format!("v2/{APP}/blobs/{envelope_digest}"));
     let read: Value = serde_json::from_slice(&envelope).unwrap();

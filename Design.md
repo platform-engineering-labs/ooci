@@ -108,10 +108,43 @@ descriptor names some bytes by their media type, their digest and their size.
 - **A platform is written `os/architecture` or `os/architecture/variant`:** `linux/arm64`,
   `linux/arm/v7`. Each part is letters, digits, `.`, `_` and `-`. Anything else is
   `invalid-platform`.
+- **A platform has a normal form,** which is the one containerd has, so that two ways of
+  writing one platform are one:
+
+  | As it is written | In its normal form |
+  |---|---|
+  | an `os` or an `architecture` with upper case letters | in lower case |
+  | the `os` `macos` | `darwin` |
+  | `aarch64` | `arm64` |
+  | `arm64` of the variant `v8` or `8` | `arm64` with no variant |
+  | `x86_64`, `x86-64` | `amd64` |
+  | `amd64` of the variant `v1` | `amd64` with no variant |
+  | `i386` | `386` |
+  | `arm` with no variant, or of the variant `7` | `arm` of the variant `v7` |
+  | `arm` of the variant `5`, `6` or `8` | `arm` of `v5`, `v6` or `v8` |
+  | `armhf` | `arm` of the variant `v7` |
+  | `armel` | `arm` of the variant `v6` |
+
+  A variant is compared in lower case. Anything else is as it is written.
+- **A platform that is read from text is given in its normal form,** and is written back so:
+  `linux/aarch64` is `linux/arm64`, and `linux/arm` is `linux/arm/v7`.
+- **Platforms are compared in their normal form:** when the platforms of an index are chosen
+  for a pull, when a base image is held to the platform that is built, and when a platform
+  that is added to a tag is put in place of the one it is.
 - **A platform that is asked for matches one an index has** where the operating system and the
-  architecture are the same, and the variant is the same where the one that is asked for says
-  a variant. One that says none matches any. Nothing is normalised: `arm64` with no variant in
-  an index is not `arm64/v8`.
+  architecture are the same, and the variant is the same where the one that is asked for has
+  a variant, each in its normal form. One that has none matches any: `linux/arm64` is asked of
+  `arm64` of `v9` as well, and `linux/arm`, which is `v7`, is not asked of `v6`.
+- **Two platforms are the same** where the operating system, the architecture and the variant
+  are the same, each in its normal form.
+- **What is written into a new index, and into the configuration of an image that is built,
+  is the normal form.** What is read is compared in its normal form, and is otherwise left as
+  it was written: an entry of an index that another tool wrote stays as it is.
+- **The vectors** are in `testdata/vectors/platforms.json`. A case of the kind `parse` is a
+  `text`, and what it is `written` back as, or the code of the error. One of the kind
+  `normal` is a `platform` and its `normal` form. One of the kind `matches` is the platform
+  that is `wanted` and the one an index `has`, whether the one `matches` the other, and
+  whether the two are the `same`.
 
 ## The store
 
@@ -160,6 +193,28 @@ A manifest must be served with its media type: it is set on the object when it i
 What is named by a digest never changes. A tag, the list of tags, the list of what refers to
 an image and the object that answers `/v2/` may.
 
+- **A manifest is written with its digest beside it.** Every manifest and index, under a tag
+  and under its digest, and every list of what refers to an image, under `referrers/` and
+  under its tag, is written with the metadata `docker-content-digest`, whose value is the
+  digest of the object's own bytes: `sha256:<hex>`. A blob, the list of tags and the object
+  that answers `/v2/` have none.
+  - A registry answers a manifest with the header `Docker-Content-Digest`. An object store
+    cannot send that header, but it sends back an object's own metadata as a header of its
+    own, and what serves the store can make the one of the other: see
+    [Serving a store](#serving-a-store).
+  - The metadata is what ostore keeps for an object: a bucket keeps it, a directory keeps
+    none.
+- **A tag that does not say the digest of its bytes is written again,** though it is the same
+  bytes: so publishing an image again puts right a tag that was written before the digest
+  was said. The same holds for a list of what refers to an image, and for its tag, when
+  something is added to it or an image is published with what refers to it. In a directory,
+  which keeps no metadata, a tag is therefore written each time.
+- **A manifest under its digest that the store has, of the right size, is not sent again,**
+  whether it says its digest or not, as below. One that was written before the digest was
+  said is put right by deleting it and publishing again, or by a tool of the store's own.
+- **A blob that is copied from another image** is copied as it is, with what it had: no
+  digest is said of a blob.
+
 ### The object that answers `/v2/`
 
 - **A client asks for `/v2/` before anything else, and it must answer 200.** An object at the
@@ -194,7 +249,7 @@ An image is published from an OCI image layout, to a reference.
   `size-mismatch`.
 - **What the store has is not sent again:** a blob, or a manifest under its digest, that the
   store has with the right size is passed over. Its bytes are not read back. A tag that is
-  already these bytes is not written again.
+  already these bytes, and says their digest beside it, is not written again.
 - **So what a store has under a digest is trusted by its size alone, and is not repaired.**
   An object of the right size and of other bytes, which a fault or another writer left there,
   stays as it is however often the image is published, and the manifest and the tag that
@@ -207,7 +262,67 @@ An image is published from an OCI image layout, to a reference.
   it is told to forget it.
 - **A reference by digest** publishes under the digest alone: no tag is written, and the list
   of tags is not touched. A digest that is not the image's is `digest-mismatch`.
-- **A tag is written over** whatever it named before.
+- **A tag is written over** whatever it named before: the last writer wins. Adding a platform
+  to a tag, below, is the one write of a tag that is not so.
+
+### Adding a platform to a tag
+
+Where each platform is built by a runner of its own, none of them has the others, and no one
+of them can publish the index. Each adds its platform to the tag.
+
+- **The image is published under its digest,** its blobs first and then its manifest, as any
+  image is. It is an image for one platform: an index is not added.
+- **The tag is then read with its version, and written back as an index** that has what it
+  had and this image, on the condition that it is still that version, or that there is still
+  none. Where that does not hold, another runner wrote it meanwhile: it is read again, and the
+  work is done over. So two runners at once do not each undo the other.
+  - A tag that is not there becomes an index of this image alone.
+  - A tag that is an index has this image added to its entries, or put in place of the
+    entry of the same platform: the same `os`, `architecture` and `variant`, each in its normal
+    form, so that an image for `arm64` takes the place of an entry that says `arm64` of
+    `v8`. The other
+    entries stay as they were, with whatever they have, and so does whatever else the index
+    has. The manifests they name are not read: a platform that the store has and the runner
+    does not is left alone, and stays listed.
+  - A tag that is one image becomes an index of that image and this one. Which platform that
+    image is for is what its configuration says, which is read from the store. Where both are
+    for one platform, the index has this one alone.
+- **The same platforms are the same index, whichever runner was first.** The entries are in
+  the order of their platforms: by `os`, then `architecture`, then `variant`, then
+  `os.version`, each as bytes, with what has none before what has one, and an entry that
+  says no platform after the others. The index is written as JSON with no space, and the names
+  of every object in the order of their bytes. So the digest that is signed when the last
+  platform is in does not depend on which runner finished first.
+- **The index is written under its digest first,** and then under the tag, as an OCI image
+  index whatever it was before. An index that was written and lost to another writer stays in
+  the store under its digest, and nothing names it.
+- **The tag is then added to the list of tags.**
+- **After 10 times in a row it is `conflict`.** The image is in the store under its digest,
+  and the tag does not have it: adding it again sends nothing but the tag.
+- **This is the one write of a tag that is on a condition.** A plain publish writes a tag
+  whatever is there, and the last writer wins: it is for whoever has the whole of what the tag
+  is to be. A publish that comes between a runner's reading of the tag and its writing makes
+  the runner read again, and add its platform to what was published. A publish that comes
+  after takes the place of the index, with every platform in it.
+- **A signature of what the tag named is not a signature of what it names now.** Each
+  platform that is added makes a new index, with a digest of its own, and a signature is of a
+  digest. So an index that is built this way is signed once, when the last platform is in:
+  until then the tag is not signed, and verifying it says so.
+
+### Copying blobs in the store
+
+Blobs are not shared between images, since a blob's key has the image's name in it. What is
+done about it is done when an image is published:
+
+- **Whoever publishes names other images of the store to look in.** A blob that the image
+  lacks there, and that one of those has under its own name with the same size, is copied by
+  the store to the image's key, and is not sent. The others are looked in in the order they
+  are named, and the first that has the blob is the one it is copied from.
+- **A copy is trusted as a blob the image already has is:** by its size alone. It is not read
+  back. Whoever pulls checks every blob against its digest, as ever.
+- **The copy has what the blob had:** its media type and its `Cache-Control`.
+- **Nothing that is stored is different for it.** An image whose blobs were copied is the
+  objects it would be if they had been sent.
 
 ### The list of tags
 
@@ -376,6 +491,277 @@ blobs/sha256/<hex>       each manifest, index, configuration and layer
 - **An image is found by its name** as the first entry that has it.
 - **`index.json` is 4 MiB at most,** as a manifest is.
 - **Nothing holds two writers of one layout apart.** A layout is one writer's at a time.
+
+## Layers
+
+A layer is made from entries: a path inside the image, and what is there. **A layer is the same
+bytes for the same entries,** whoever makes it and when. Nothing is read from a filesystem's
+metadata: what the caller says of an entry is what the layer says. Nothing of the machine gets
+in: no umask, no locale, no name of a user, and no time but the ones that are given.
+
+### Entries
+
+- **An entry is** a directory; a regular file, with its size and its contents; a symbolic link,
+  with its target; or a hard link, to another path of the same layer. Devices, sockets and
+  pipes are not made.
+- **Each has a mode:** the nine permission bits, with setuid, setgid and sticky. More than
+  those twelve bits is `invalid-entry`. A symbolic link's is `0777`. A hard link has none of
+  its own: it is the file it links to, and is written with that file's mode, owner and time.
+- **Each has an owner,** a user and a group as numbers, which are 0 and 0 where none is said.
+  No name of a user or a group is written.
+- **Each has a time,** in whole seconds after the Unix epoch: its own, or the layer's where it
+  has none. The layer's is the epoch where none is said.
+- **A path** is from the root of the image, as UTF-8, with `/` between its parts and none
+  before the first or after the last: `usr/bin/app`. One that is empty, begins or ends with
+  `/`, has a NUL, or has a part that is empty, `.` or `..` is `invalid-entry`. So is one with
+  a part that begins `.wh.`: that is a whiteout, which takes away what a layer below has, and
+  is not made here.
+- **A path is given once.** Twice is `duplicate-entry`.
+- **What is in something is in a directory.** An entry whose parent is given, and is a file or
+  a link, is `not-a-directory`.
+- **A directory that no entry names, and that an entry is in, is written** as a directory of
+  mode `0755`, owned by 0 and 0, with the layer's time.
+- **A hard link is to a regular file of the layer that is before it** in the order below. To
+  a path that is not in the layer, to what is not a regular file, to another hard link, or to
+  a file that is after it, it is `invalid-hard-link`.
+- **A symbolic link's target is the caller's,** and is not checked, but that it is not empty.
+- **A file's contents are as many bytes as it was said to be.** More or fewer is
+  `size-mismatch`. A file is read as it is written, and is not held in memory.
+
+### The tar
+
+A layer is a tar in the pax format of POSIX.1-2001, written in one way. **Its SHA-256 is the
+layer's `diff_id`,** which is what an image's configuration names a layer by, and is what
+another implementation must have for the same entries.
+
+- **The order** is that of the paths as bytes, whatever order the entries are given in. A
+  path is compared as it is given, with no `/` at its end. So a directory is before what is in
+  it, and `a-b` is between `a` and `a/b`.
+- **Everything is in blocks of 512 bytes.** An entry is a header block, and, for a file, its
+  contents, followed by zero bytes up to a whole block. After the last entry are two blocks of
+  zero bytes, and nothing after them.
+- **The header block,** in which every byte that is not said here is zero:
+
+  | Offset | Length | Field | What is written |
+  |---|---|---|---|
+  | 0 | 100 | name | the first 100 bytes of the path; a directory's path has a `/` at its end |
+  | 100 | 8 | mode | seven octal digits, with zeros before them, and a NUL |
+  | 108 | 8 | uid | the same |
+  | 116 | 8 | gid | the same |
+  | 124 | 12 | size | eleven octal digits, with zeros before them, and a NUL: the bytes of a file's contents, and 0 for anything else |
+  | 136 | 12 | mtime | the same: the seconds after the epoch |
+  | 148 | 8 | chksum | six octal digits, with zeros before them, a NUL and a space: the sum of the bytes of the block, with these eight taken as spaces |
+  | 156 | 1 | typeflag | `0` a file, `5` a directory, `2` a symbolic link, `1` a hard link |
+  | 157 | 100 | linkname | the first 100 bytes of the target of a link |
+  | 257 | 6 | magic | `ustar` and a NUL |
+  | 263 | 2 | version | `00` |
+
+  `uname`, `gname`, `devmajor`, `devminor` and `prefix` are zero bytes. The `prefix` is never
+  used: a path that does not go in `name` is in an extended header.
+- **An extended header is before the header of an entry** where something of the entry does
+  not go in its fields. It has one record for each of these, and no other:
+
+  | Record | Where |
+  |---|---|
+  | `gid` | the group is more than 2097151, which is seven octal digits; the field is then 0 |
+  | `linkpath` | the target of a link is more than 100 bytes, or has a byte that is not ASCII |
+  | `mtime` | the time is more than 8589934591, which is eleven octal digits; the field is then 0 |
+  | `path` | the path, with its `/` where it is a directory's, is more than 100 bytes, or has a byte that is not ASCII |
+  | `size` | a file is more than 8589934591 bytes; the field is then 0 |
+  | `uid` | the user is more than 2097151; the field is then 0 |
+
+  - The records are in that order, which is the order of their names.
+  - A record is its own length in decimal, a space, the name, `=`, the value and a newline.
+    The length is that of the whole record, itself included. Numbers are decimal.
+  - The extended header is a header block with the name `PaxHeader`, the mode `0000644`, the
+    user 0 and the group 0, the size of its records, the time 0 and the typeflag `x`; then
+    the records, and zero bytes up to a whole block.
+- **Not written:** global extended headers, GNU's headers, sparse files, and anything after
+  the two blocks of zeros.
+- **The vectors** are in `testdata/vectors/layers.json`: each case is the `entries` of a
+  layer in the order they are given in, the layer's `mtime`, and the `diff_id` and the size
+  of the tar, or the code of the error. An entry has a `path`, a `kind` of `directory`,
+  `file`, `symlink` or `hard-link`, and where it has them a `mode`, a `uid`, a `gid`, an
+  `mtime`, a `target`, and the contents of a file as `contents_b64`, with the `size` it is
+  said to be where that is another.
+
+### Compression
+
+- **A layer is the tar as it is,** of the media type
+  `application/vnd.oci.image.layer.v1.tar`, **or the tar compressed with gzip,**
+  `application/vnd.oci.image.layer.v1.tar+gzip`, which is what is made where nothing is said.
+- **The gzip is one member,** whose header has no name, no comment, the time 0 and the
+  operating system 255, which is "unknown". It is compressed at level 6.
+- **The compressed bytes are not held to be the same in another implementation,** or in
+  another version of the compressor: only that this one, as it is, makes the same bytes for
+  the same tar. What every implementation agrees on is the `diff_id`. So the digest of a
+  layer's blob, and with it the digest of the manifest, is the same for two builds by one
+  version of this library, and need not be between this library and another.
+- **A layer is written to the layout as it is made,** with the digest of the blob and the
+  `diff_id` worked out on the way. It takes its name when all of it is there.
+
+### Entries from a directory
+
+For a caller that has a directory on disk, entries are made from it: its directories, its
+files and its symbolic links, with paths from it.
+
+- **From the disk come** the names, the contents, the targets of links, and the permission
+  bits with setuid, setgid and sticky, which is where a disk says that a file is run.
+- **Not from the disk:** who owns a file, which is the user and the group the caller gives
+  for all of them; when it was changed, which is the layer's time; and whether two names are
+  one file, which they are not in the layer.
+- **A name that is not UTF-8, and what is neither a directory, a file nor a link,** is
+  `invalid-entry`.
+
+### Reading a file out of an image
+
+A file is read out of the layers of an image that is in a layout: for one thing, to learn
+which number a name is from a base image's `/etc/passwd`.
+
+- **The layers are read from the top one down,** and the first that says anything of the
+  path is the one that is believed:
+  - the file itself. Where a layer has the path more than once, it is the last;
+  - a whiteout of it, or of a directory it is in: a name in that directory that is `.wh.` and
+    the name that is taken away. Or `.wh..wh..opq` in a directory it is in, which takes away
+    everything the layers below have there. The file is then not there;
+  - something that is not a directory at the path of a directory it is in. The file is then
+    not there.
+- **In one layer, the file is believed before the whiteout:** a whiteout is of what is
+  below.
+- **What is at the path and is a directory or a link is `not-a-file`.** Links are not
+  followed.
+- **A layer is checked against its digest before it is read.** It is a tar, or one compressed
+  with gzip, of OCI's media types or Docker's. Another is `unsupported-layer`, and what is not
+  a tar is `invalid-layer`. It is read as ustar, pax, or with GNU's long names.
+- **No more than 64 GiB of a layer is read,** once it is not compressed, and no more of the
+  file than the caller says: `too-large`. A few bytes of gzip can be very many.
+
+## Owners that are names
+
+A layer has numbers and no names. Where a caller has an owner as a name, which number it is
+is what the image itself says:
+
+- **`root` is 0,** as a user and as a group, whatever the image says and whether it says
+  anything.
+- **Any other user is the number that the image's `/etc/passwd` gives it,** and any other
+  group the number that its `/etc/group` gives it: the third field of the first line whose
+  first field is the name.
+- **Where the image has no such file, the name is no number:** `no-passwd`, `no-group`.
+  Where the name is not in the file: `unknown-user`, `unknown-group`. An image that needs the
+  number is then not built.
+- **The files are read as they are written:** lines of fields with `:` between them. A line
+  that is empty, or begins with `#`, `+` or `-`, is passed over. A line with no name, fewer
+  than three fields, or a third field that is not a number from 0 to 4294967295 is
+  `invalid-passwd` or `invalid-group`, and so is a file that is not UTF-8.
+- **The files are the image's own:** those among the entries it is built from, or those of
+  its base image, read out of its layers as above, 4 MiB of each at most.
+
+## Building an image
+
+An image for one platform is built from layers that are in a layout: a configuration and a
+manifest are written there. **An image is the same bytes for the same layers, the same
+configuration and the same times,** and so has the same digest.
+
+- **The platform** is an `os` and an `architecture`, and a `variant` where there is one.
+- **The layers** are in the order they are given, the lowest first. Each is a blob the layout
+  has, with its `diff_id`: one that was made as above, or one whose `diff_id` is worked out
+  by reading it. A layer the layout lacks is `missing-content`.
+- **The configuration** is an OCI image configuration, written as JSON with no space and the
+  names of every object in the order of their bytes:
+  - `os`, `architecture`, `variant` where there is one;
+  - `created`: the time the caller gives, as RFC 3339 in UTC to the second. It is the Unix
+    epoch, `1970-01-01T00:00:00Z`, where none is given;
+  - `config`, where anything of it is said: `User`, `ExposedPorts`, `Env`, `Entrypoint`,
+    `Cmd`, `Volumes`, `WorkingDir`, `Labels` and `StopSignal`, each only where it is said.
+    A port and a volume are a name with an empty object;
+  - `rootfs`: `{"type":"layers","diff_ids":[…]}`, a `diff_id` for each layer in order;
+  - `history`: an entry for each layer, and for each step that made none, in the order they
+    are given, with `created` as above, `created_by`, `comment` and `author` where they are
+    said, and `empty_layer` true for a step that made no layer.
+- **The manifest** is an OCI image manifest: `schemaVersion`, `mediaType`, `config` and
+  `layers`, in that order, with no space. The configuration's media type is
+  `application/vnd.oci.image.config.v1+json`.
+- **These bytes are this implementation's.** Another may write the same configuration with
+  other bytes, and so have another digest for the same image: what the two must agree on is
+  each layer's `diff_id`.
+
+### On a base image
+
+- **The base is an image in the same layout,** by the digest of its manifest. An index is
+  taken for its manifest of the platform that is built: `no-matching-platform` where it has
+  none.
+- **A base for another platform is refused:** `wrong-platform`. The base's configuration
+  says which it is for, and it is the one that is built where the `os` and the `architecture`
+  are the same, and the `variant` is the same where the one that is built says a variant.
+- **The layers are the base's, as its manifest names them, and then the new ones.** The
+  `diff_ids` likewise. A base whose configuration does not have a `diff_id` for each of its
+  layers is `invalid-config`.
+- **The history is the base's, as it is, and then the new.**
+- **The configuration begins as the base's,** with everything it has, and then:
+  - `os`, `architecture` and `created` are the new image's, and `variant` where one is said;
+  - `User`, `WorkingDir`, `StopSignal`, `Entrypoint` and `Cmd` are each the new one where one
+    is said, and the base's otherwise. An `Entrypoint` that is said with no `Cmd` takes the
+    base's `Cmd` away, which was for the base's entrypoint;
+  - `Env` is the base's, with each variable that is said in place of the one of its name, or
+    after the others;
+  - `Labels`, `ExposedPorts` and `Volumes` are the base's and the new ones, and a label that
+    is said is in place of the one of its name.
+
+### An index of several platforms
+
+Where one machine builds every platform, it makes the index itself and publishes it once.
+
+- **An index lists manifests that are in the layout,** each with its `mediaType`, its
+  `digest`, its `size` and its `platform`: the one its descriptor says, or the one its
+  configuration says where its descriptor says none, in its normal form.
+- **Two of one platform are `duplicate-platform`,** and an index in an index is
+  `invalid-manifest`.
+- **An index is written in one way, however it is made.** Its entries are in the order of
+  their platforms, whatever order they are given in: by `os`, then `architecture`, then
+  `variant`, then `os.version`, each as bytes, with what has none before what has one. It is
+  JSON with no space, and the names of every object in the order of their bytes.
+- **So an index that one machine makes, and the index a tag becomes when the same manifests
+  are added to it one at a time,** in whatever order, are the same bytes, with one digest:
+  one signature is of both.
+- **An index in another order** is not made here. One that a caller has as bytes is added to
+  a layout as the bytes it is, as any manifest is.
+
+## A layout as a tar
+
+A layout is written as one file for what loads images: `docker load`, `podman load` and Apple's
+`container image load`.
+
+- **The tar is the layout:** `oci-layout`, `index.json` and `blobs/sha256/<hex>`. It is
+  written as a layer is, in the tar set out above, with every file of mode `0644` and every
+  directory `0755`, owned by 0 and 0, at the Unix epoch. So the same layout is the same tar.
+- **Of one image,** it has the blobs that image leads to and no others, each checked against
+  its digest as it is written, and an `index.json` that lists the image alone. Where it was
+  asked for by a name, its entry has that name as `org.opencontainers.image.ref.name`, and as
+  `io.containerd.image.name` with `:latest` after it where the name has no tag, which is the
+  name it is loaded as. What refers to the image is left out.
+- **Of everything,** it has every blob of the layout and its `index.json` as it is.
+- **There is also a `manifest.json`,** which is the list Docker's own loader reads: for each
+  image for one platform, `Config` and `Layers` as paths of the tar, and `RepoTags` with its
+  name.
+- **An index has no entry there, unless a platform is said for that loader.** It is then
+  listed as its manifest of that platform, which matches as a platform that is asked for
+  does: `no-matching-platform` where the index has none. The tar is the whole index all the
+  same, with every platform's blobs, and `manifest.json` is one file more in it.
+- **Which loader takes which, as it was shown:**
+
+  | Loader | What it takes |
+  |---|---|
+  | Apple's `container image load` | the layout, with one image or an index |
+  | `podman load` | the layout, with one image or an index |
+  | `docker load`, with Docker's classic image store, which holds one platform | `manifest.json`: one image for one platform. A tar with none is refused: "does not contain a manifest.json" |
+
+  The tar of an index with a platform said for Docker's loader is loaded by it, and what it
+  loads runs: the same tar is loaded by Apple's `container` too, which takes the index.
+- **Read back,** every file of the tar named `blobs/sha256/<hex>` is added to a layout,
+  checked against the digest its name says. Then each entry of the tar's `index.json` is
+  listed in the layout: one with a name is given that name there. Nothing else of the tar is
+  read, and no path of the tar is a path that is written to. A tar with no `oci-layout` of
+  version 1.0.0, or no `index.json`, is `invalid-layout`.
 
 ## Signatures
 
@@ -569,9 +955,26 @@ and may.
 | `no-matching-platform` | an index has no manifest for any platform that was asked for |
 | `invalid-layout` | a directory is not an OCI image layout, or cannot be made one |
 | `invalid-tag-list` | the list of an image's tags is not one |
-| `conflict` | the list of tags was changed by another writer 10 times in a row; the tag is published, and not listed |
+| `conflict` | the list of tags, the list of what refers to an image, or a tag that a platform is added to, was changed by another writer 10 times in a row; what was written under a digest is there, and is not listed |
 | `unversioned` | the store says no version of the list of tags, so it is not changed |
 | `read-only` | a registry that was opened to be read was asked to publish or to sign |
+| `invalid-entry` | an entry of a layer is not one: its path, its mode or its target |
+| `duplicate-entry` | a path is given twice among the entries of a layer |
+| `invalid-hard-link` | a hard link is to what is not a regular file of the layer that is before it |
+| `not-a-directory` | an entry of a layer is in something that is not a directory |
+| `invalid-layer` | a layer that somebody else made is not a tar that can be read |
+| `unsupported-layer` | a layer is of a media type that is not read: neither a tar nor one compressed with gzip |
+| `not-a-file` | what is at a path of an image is a directory or a link, where a regular file was asked for |
+| `no-passwd` | a user was asked for by name, and the image has no `/etc/passwd` |
+| `no-group` | a group was asked for by name, and the image has no `/etc/group` |
+| `unknown-user` | a user is not in the image's `/etc/passwd` |
+| `unknown-group` | a group is not in the image's `/etc/group` |
+| `invalid-passwd` | the image's `/etc/passwd` has a line that is not one |
+| `invalid-group` | the image's `/etc/group` has a line that is not one |
+| `invalid-config` | the configuration of an image is not one, or does not say what is asked of it |
+| `wrong-platform` | a base image is for another platform than the one that is built |
+| `duplicate-platform` | two manifests of one index are for the same platform |
+| `tag-required` | a platform was to be added to a reference by digest: it is a tag that is changed |
 | `invalid-envelope` | bytes are not the envelope of a Notary Project signature |
 | `unsupported-signature` | a signature is of a kind that is not verified here; nothing says it is not a good one |
 | `wrong-target` | a signature is of something else than the image |
@@ -614,6 +1017,30 @@ crane:
 - **Encode nothing on the way.** A manifest that is asked for with `Accept-Encoding: gzip`
   must come as it was written: compression is off for what serves the store.
 
-There is no authentication beyond what the store, or what serves it, has. A client asks for a
-tag with `HEAD` and reads `Docker-Content-Digest`; an object store does not send that header,
-and the client then gets the manifest and takes its digest itself.
+And one thing more, which only some clients need:
+
+- **Answer a manifest with the header `Docker-Content-Digest`.** A client asks for a tag with
+  `HEAD` and reads that header. Docker, podman, containerd, skopeo and crane do without it:
+  they get the manifest and take its digest themselves. Apple's `container` does not, and
+  refuses a registry that does not send it.
+  - An object store does not send the header, but it sends what a manifest was written with,
+    its digest as the metadata `docker-content-digest`, as a header of its own:
+
+    | Store | The header it sends |
+    |---|---|
+    | S3 | `x-amz-meta-docker-content-digest` |
+    | Google Cloud Storage | `x-goog-meta-docker-content-digest` |
+    | Azure Blob Storage | `x-ms-meta-docker_content_digest` |
+
+  - So one rule in what serves the store makes the header: where a response has the store's
+    header, its value is sent as `Docker-Content-Digest` as well. In front of S3, that is a
+    rule of the CDN that copies the response header `x-amz-meta-docker-content-digest` to
+    `Docker-Content-Digest`. The rule names the store's header, so it is a rule for what is
+    behind it, and another store needs another.
+  - **Only the one for S3 has been shown:** with it, Apple's `container` pulled and ran an
+    image that was published here. The headers of the other two are what those stores are
+    documented to send, and no client has been tried against them.
+  - A directory keeps no metadata, so what serves one works the digest out itself, or does
+    without the clients that need it.
+
+There is no authentication beyond what the store, or what serves it, has.

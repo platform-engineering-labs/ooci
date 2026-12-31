@@ -151,6 +151,74 @@ pub enum Error {
     /// valid at the time of signing. Holds why.
     #[error("the signer cannot sign: {0}")]
     InvalidSigner(String),
+    /// An entry of a layer is not one: its path is empty, begins or ends
+    /// with `/`, or has a part that is empty, `.` or `..`; its mode has more
+    /// than its twelve bits; or it is something a layer does not have, as a
+    /// device is. Holds the path, and why.
+    #[error("{0:?} is not an entry of a layer: {1}")]
+    InvalidEntry(String, String),
+    /// A path is given twice among the entries of a layer. Holds the path.
+    #[error("{0:?} is given twice")]
+    DuplicateEntry(String),
+    /// A hard link is to what is not a regular file of the layer, or to
+    /// one that is not before it in the order of the layer. Holds the path
+    /// of the link, and its target with why.
+    #[error("{0:?} is a hard link to what it cannot be one to: {1}")]
+    InvalidHardLink(String, String),
+    /// An entry of a layer is in something that is not a directory. Holds
+    /// its path, and the path of what it is in.
+    #[error("{0:?} is in {1:?}, which is not a directory")]
+    NotADirectory(String, String),
+    /// A layer that somebody else made is not a tar that can be read. Holds
+    /// the layer, and why.
+    #[error("{0} is not a layer that can be read: {1}")]
+    InvalidLayer(String, String),
+    /// A layer is of a media type that is not read here: it is neither a
+    /// tar nor one that is compressed with gzip. Holds the media type.
+    #[error("a layer of the media type {0:?} is not read")]
+    UnsupportedLayer(String),
+    /// What is at a path of an image is a directory or a link, where a
+    /// regular file was asked for. Holds the path, and the image.
+    #[error("{0} is not a regular file")]
+    NotAFile(String),
+    /// A user was asked for by name, and the image has no `/etc/passwd` to
+    /// say which number the name is. Holds the name.
+    #[error("the image has no /etc/passwd, so the user {0:?} is no number")]
+    NoPasswd(String),
+    /// A group was asked for by name, and the image has no `/etc/group`.
+    /// Holds the name.
+    #[error("the image has no /etc/group, so the group {0:?} is no number")]
+    NoGroup(String),
+    /// A user is not in the image's `/etc/passwd`. Holds the name.
+    #[error("the user {0:?} is not in the image's /etc/passwd")]
+    UnknownUser(String),
+    /// A group is not in the image's `/etc/group`. Holds the name.
+    #[error("the group {0:?} is not in the image's /etc/group")]
+    UnknownGroup(String),
+    /// An image's `/etc/passwd` has a line that is not one. Holds why.
+    #[error("the image's /etc/passwd is not one: {0}")]
+    InvalidPasswd(String),
+    /// An image's `/etc/group` has a line that is not one. Holds why.
+    #[error("the image's /etc/group is not one: {0}")]
+    InvalidGroup(String),
+    /// The configuration of an image is not one: it is not JSON, does not
+    /// say its platform, or does not have a `diff_id` for each layer of its
+    /// manifest. Holds the configuration, and why.
+    #[error("{0} is not the configuration of an image: {1}")]
+    InvalidConfig(String, String),
+    /// An image is of another platform than the one that was asked for:
+    /// the base of an image that is built. Holds the platform that was
+    /// wanted, and the one that was found.
+    #[error("the image is for {found}, and not for {wanted}")]
+    WrongPlatform { wanted: String, found: String },
+    /// Two manifests of one index are for the same platform. Holds the
+    /// platform.
+    #[error("two manifests are for the platform {0}")]
+    DuplicatePlatform(String),
+    /// A reference by digest was given where a tag is what is changed.
+    /// Holds the reference.
+    #[error("{0} is not a tag, and a platform is added to a tag")]
+    TagRequired(String),
     /// What opki says of a publisher's trust, of a certificate or of a
     /// signature. The code is opki's own, as `certificate-not-found`,
     /// `not-valid-at-signing` and `bad-signature` are.
@@ -211,6 +279,23 @@ impl Error {
             }
             Error::UnsupportedKey(_) => "unsupported-key",
             Error::InvalidSigner(_) => "invalid-signer",
+            Error::InvalidEntry(..) => "invalid-entry",
+            Error::DuplicateEntry(_) => "duplicate-entry",
+            Error::InvalidHardLink(..) => "invalid-hard-link",
+            Error::NotADirectory(..) => "not-a-directory",
+            Error::InvalidLayer(..) => "invalid-layer",
+            Error::UnsupportedLayer(_) => "unsupported-layer",
+            Error::NotAFile(_) => "not-a-file",
+            Error::NoPasswd(_) => "no-passwd",
+            Error::NoGroup(_) => "no-group",
+            Error::UnknownUser(_) => "unknown-user",
+            Error::UnknownGroup(_) => "unknown-group",
+            Error::InvalidPasswd(_) => "invalid-passwd",
+            Error::InvalidGroup(_) => "invalid-group",
+            Error::InvalidConfig(..) => "invalid-config",
+            Error::WrongPlatform { .. } => "wrong-platform",
+            Error::DuplicatePlatform(_) => "duplicate-platform",
+            Error::TagRequired(_) => "tag-required",
             Error::Trust(error) => error.code(),
             Error::Store(error) => error.code(),
             Error::Io(_) => "io",

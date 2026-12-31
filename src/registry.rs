@@ -5,8 +5,8 @@
 //! with nothing running.
 
 use crate::{
-    Body, Descriptor, Digest, Document, Error, Layout, Name, Platforms, Pointer, Reference, Result,
-    Tag, error::io_at, error::too_large, media_type, model::MANIFEST_MAX,
+    Body, Descriptor, Digest, Document, Error, Layout, Name, Platform, Platforms, Pointer,
+    Reference, Result, Tag, error::io_at, error::too_large, media_type, model::MANIFEST_MAX,
 };
 use ostore::{Got, Meta, ObjectKey, Size, Source, Store, When, Wrote};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,10 @@ pub const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// The `Cache-Control` of an object that changes: a tag, a list of tags, and
 /// the object that answers `/v2/`.
 pub const CACHE_MUTABLE: &str = "no-cache";
+/// The name of the metadata that every manifest and index is written with,
+/// and every list of what refers to an image: the digest of the object's
+/// bytes, as `sha256:<hex>`.
+pub const DIGEST_METADATA: &str = "docker-content-digest";
 /// The most bytes of a list of tags that are taken into memory: 4 MiB.
 pub const TAG_LIST_MAX: u64 = 4 * 1024 * 1024;
 /// How many times a list of tags is read and written again where another
@@ -199,6 +203,12 @@ pub struct PublishOptions {
     /// its signatures, and whatever else has it as its subject. It is not,
     /// where nothing is said.
     pub referrers: bool,
+    /// Other images of the store to look in for a blob that this one lacks
+    /// there. A blob that one of them has, of the right size, is copied by
+    /// the store and is not sent: a blob's key has the image's name in it,
+    /// so images share nothing unless it is copied. None are looked in,
+    /// where nothing is said.
+    pub copy_from: Vec<Name>,
 }
 
 /// One pull: what it is of, what it may fetch, and what it has counted.
@@ -366,8 +376,20 @@ struct Plan {
     seen: BTreeSet<Digest>,
 }
 
+fn key_of(text: String) -> Result<ObjectKey> {
+    key(text)
+}
+
 fn key(text: String) -> Result<ObjectKey> {
     Ok(ObjectKey::new(text)?)
+}
+
+/// What is said of a manifest, an index or a list of what refers to an
+/// image besides `meta`: the digest of its bytes, as metadata. What serves
+/// a bucket can send it as the header `Docker-Content-Digest`, which a
+/// bucket does not send and one client asks for.
+fn digested(meta: Meta, bytes: &[u8]) -> Meta {
+    meta.with(DIGEST_METADATA, Digest::of(bytes).to_string())
 }
 
 fn immutable(media_type: &str) -> Meta {
@@ -795,14 +817,14 @@ impl Registry {
             });
         }
         let mut plan = Plan::default();
-        self.plan(from, &root, None, 0, &mut plan)?;
+        Registry::plan(from, &root, None, 0, &mut plan)?;
         let Some(document) = plan.documents.last().cloned() else {
             return Err(Error::NotFound(root.to_string()));
         };
         let mut referrers = Vec::new();
         if options.referrers {
             for entry in from.referrers(&root)? {
-                self.plan(from, &entry.digest, Some(&entry), 0, &mut plan)?;
+                Registry::plan(from, &entry.digest, Some(&entry), 0, &mut plan)?;
                 referrers.push(entry);
             }
         }
@@ -810,6 +832,19 @@ impl Registry {
         for blob in &plan.blobs {
             let key = key(blob_key(name, &blob.digest))?;
             if store.size(&key)? == Size::Known(blob.size) {
+                continue;
+            }
+            // what another image has is copied by the store, and is
+            // trusted as what this image has is: by its size
+            let mut copied = false;
+            for other in options.copy_from.iter().filter(|other| *other != name) {
+                let theirs = key_of(blob_key(other, &blob.digest))?;
+                if store.size(&theirs)? == Size::Known(blob.size) && store.copy(&theirs, &key)? {
+                    copied = true;
+                    break;
+                }
+            }
+            if copied {
                 continue;
             }
             let path = from.blob_path(&blob.digest);
@@ -838,18 +873,178 @@ impl Registry {
         self.ping(store)?;
         if let Some(tag) = as_.tag() {
             let key = key(manifest_key(name, as_.pointer()))?;
+            // a tag that is these bytes and says their digest is not
+            // written again: one that does not say it, as one that was
+            // written before the digest was said, is
             let there = self.small(&key, MANIFEST_MAX)?;
-            if !there.is_some_and(|(bytes, over)| !over && bytes == document.bytes()) {
-                send(
-                    store,
-                    &key,
-                    document.bytes(),
-                    &mutable(document.media_type()),
-                )?;
+            let same = there.is_some_and(|(bytes, over)| !over && bytes == document.bytes());
+            if !(same && self.says_digest(&key, document.bytes())?) {
+                let meta = digested(mutable(document.media_type()), document.bytes());
+                send(store, &key, document.bytes(), &meta)?;
             }
             self.list(store, name, tag)?;
         }
         Ok(document.descriptor().clone())
+    }
+
+    /// The blobs, and then the manifests and indexes each after what it
+    /// names, that the manifest or the index `digest` of `from` leads to.
+    pub(crate) fn parts(
+        from: &Layout,
+        digest: &Digest,
+    ) -> Result<(Vec<Descriptor>, Vec<Document>)> {
+        let mut plan = Plan::default();
+        Registry::plan(from, digest, None, 0, &mut plan)?;
+        Ok((plan.blobs, plan.documents))
+    }
+
+    /// Publish the image `what` of the layout `from`, which is for one
+    /// platform, as that platform of the tag `as_`. See
+    /// [`Registry::add_platform_with`].
+    pub fn add_platform(
+        &self,
+        from: &Layout,
+        what: Local<'_>,
+        as_: &Reference,
+    ) -> Result<Descriptor> {
+        self.add_platform_with(from, what, as_, &PublishOptions::default())
+    }
+
+    /// Publish the image `what` of the layout `from`, which is for one
+    /// platform, as that platform of the tag `as_`: for where each platform
+    /// is built by a runner of its own, and none of them has the others.
+    ///
+    /// The image is published under its digest, as [`Registry::publish`]
+    /// does. Then the tag is read with its version, and written back as an
+    /// index that has what it had and this image, on the condition that it
+    /// is still that version: where another runner wrote it meanwhile, it
+    /// is read again and the work is done over, so that neither undoes the
+    /// other.
+    ///
+    /// - A tag that is not there becomes an index of this image alone.
+    /// - A tag that is an index has this image added, or put in place of
+    ///   the entry of the same platform: the same os, architecture and
+    ///   variant. The manifests of the other platforms are not read, and
+    ///   stay listed as they were.
+    /// - The entries are in the order of their platforms, so the same
+    ///   platforms are the same index whichever was added first.
+    /// - A tag that is one image becomes an index of that image and this
+    ///   one, or of this one alone where both are for one platform.
+    ///
+    /// The index is a new one, with a digest of its own: a signature of
+    /// what the tag named before is not a signature of it.
+    ///
+    /// Gives what names the index the tag now is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Registry::publish`], and:
+    ///
+    /// - [`Error::TagRequired`] where `as_` is by a digest.
+    /// - [`Error::InvalidManifest`] where `what` is an index.
+    /// - [`Error::Conflict`] where the tag was changed by another writer
+    ///   [`TAG_LIST_TRIES`] times in a row. The image is in the store under
+    ///   its digest, and the tag does not have it.
+    /// - [`Error::Unversioned`] where the store says no version of the tag.
+    pub fn add_platform_with(
+        &self,
+        from: &Layout,
+        what: Local<'_>,
+        as_: &Reference,
+        options: &PublishOptions,
+    ) -> Result<Descriptor> {
+        let store = self.store()?;
+        let Some(tag) = as_.tag() else {
+            return Err(Error::TagRequired(as_.to_string()));
+        };
+        let name = as_.name();
+        let digest = match what {
+            Local::Digest(digest) => digest.clone(),
+            Local::Named(named) => match from.find(named)? {
+                Some(entry) => entry.digest,
+                None => {
+                    let within = from.root().display();
+                    return Err(Error::NotFound(format!("{named:?} in {within}")));
+                }
+            },
+        };
+        // in its normal form, which is how it is written into the index
+        let platform = from.platform_of(&digest)?.normalized();
+        let pinned = Reference::by_digest(name.clone(), digest.clone());
+        let mut entry = self.publish_with(from, Local::Digest(&digest), &pinned, options)?;
+        entry.platform = Some(platform.clone());
+        let entry = serde_json::to_value(&entry).map_err(|error| not_an_index(&error))?;
+
+        let key = key_of(manifest_key(name, as_.pointer()))?;
+        // the same platform: the same os, architecture and variant
+        let same = |has: &Platform| has.same(&platform);
+        for _ in 0..TAG_LIST_TRIES {
+            let mut to = Capped::new(MANIFEST_MAX);
+            let when = match store.read_versioned(&key, None, &mut to) {
+                Err(_) if to.over => return Err(too_large(key.to_string(), MANIFEST_MAX)),
+                Err(error) => return Err(error.into()),
+                Ok(Got::Missing) => When::Absent,
+                Ok(Got::Found(Some(version))) => When::Is(version),
+                Ok(Got::Found(None) | Got::Unchanged) => {
+                    return Err(Error::Unversioned(key.to_string()));
+                }
+            };
+            let mut index = serde_json::json!({ "schemaVersion": 2 });
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            if when != When::Absent {
+                let current = Document::parse(to.bytes.clone())?;
+                match current.body() {
+                    // what else an index has, and what its entries have,
+                    // stays as it was
+                    Body::Index(_) => {
+                        index = serde_json::from_slice(&to.bytes)
+                            .map_err(|error| not_an_index(&error))?;
+                        entries = index["manifests"].as_array().cloned().unwrap_or_default();
+                    }
+                    // one image: which platform it is for is what its
+                    // configuration says
+                    Body::Manifest(manifest) => {
+                        if manifest.config.size > MANIFEST_MAX {
+                            return Err(too_large(key.to_string(), MANIFEST_MAX));
+                        }
+                        let config =
+                            crate::sign::Content::envelope(&self.content(name), &manifest.config)?;
+                        let what = format!("the configuration of {}", current.digest());
+                        let mut old = current.descriptor().clone();
+                        let has = crate::image::platform_of(&what, &config)?;
+                        old.platform = Some(has.normalized());
+                        entries.push(
+                            serde_json::to_value(&old).map_err(|error| not_an_index(&error))?,
+                        );
+                    }
+                }
+            }
+            let of_same = |has: &serde_json::Value| {
+                let platform = serde_json::from_value::<Platform>(has["platform"].clone());
+                platform.is_ok_and(|platform| same(&platform))
+            };
+            match entries.iter_mut().find(|has| of_same(has)) {
+                Some(has) => *has = entry.clone(),
+                None => entries.push(entry.clone()),
+            }
+            // in the order of their platforms, and written in one way, as
+            // an index that is made in one go is
+            let bytes =
+                crate::image::index_of(index, entries).map_err(|error| not_an_index(&error))?;
+            let index = Document::parse(bytes)?;
+            if index.bytes() != to.bytes || !self.says_digest(&key, index.bytes())? {
+                // under its digest first, and then the tag
+                self.send_document(store, name, &index)?;
+                let staged = staged(index.bytes())?;
+                let meta = digested(mutable(index.media_type()), index.bytes());
+                if store.write_if(&key, staged.path(), &when, &meta)? != Wrote::Written {
+                    continue;
+                }
+            }
+            self.list(store, name, tag)?;
+            return Ok(index.descriptor().clone());
+        }
+        Err(Error::Conflict(key.to_string(), TAG_LIST_TRIES))
     }
 
     /// Write `bytes` as a blob of the image `name`, unless the store has it.
@@ -873,13 +1068,19 @@ impl Registry {
         let key = key(manifest_key(name, &pointer))?;
         match store.size(&key)? == Size::Known(document.descriptor().size) {
             true => Ok(()),
-            false => send(
-                store,
-                &key,
-                document.bytes(),
-                &immutable(document.media_type()),
-            ),
+            false => {
+                let meta = digested(immutable(document.media_type()), document.bytes());
+                send(store, &key, document.bytes(), &meta)
+            }
         }
+    }
+
+    /// Whether the object under `key` says, as its metadata, that its
+    /// digest is that of `bytes`. A store that keeps no metadata, as a
+    /// directory, says nothing of any object.
+    fn says_digest(&self, key: &ObjectKey, bytes: &[u8]) -> Result<bool> {
+        let said = self.source().metadata(key)?.unwrap_or_default();
+        Ok(said.get(DIGEST_METADATA) == Some(&Digest::of(bytes).to_string()))
     }
 
     /// What refers to the manifest or the index `digest` of the image
@@ -946,7 +1147,7 @@ impl Registry {
                     .filter(|(_, over)| !over)
                     .map(|(bytes, _)| bytes),
             };
-            let mut index: serde_json::Value = match current {
+            let mut index: serde_json::Value = match &current {
                 None => serde_json::json!({
                     "schemaVersion": 2,
                     "mediaType": media_type::OCI_INDEX,
@@ -956,7 +1157,7 @@ impl Registry {
                     if Document::parse(bytes.clone())?.as_index().is_none() {
                         return Err(not_a_list(&list));
                     }
-                    serde_json::from_slice(&bytes).map_err(invalid)?
+                    serde_json::from_slice(bytes).map_err(invalid)?
                 }
             };
             let entries = index["manifests"]
@@ -965,18 +1166,25 @@ impl Registry {
             let has = entries
                 .iter()
                 .any(|has| has["digest"].as_str() == Some(entry.digest.as_str()));
-            if has && when != When::Absent {
+            // a list that has the entry, and says its own digest, is as
+            // it should be: one that does not say it is written again as
+            // it is
+            let mut bytes = current.unwrap_or_default();
+            if has && when != When::Absent && self.says_digest(&list, &bytes)? {
                 listed = true;
                 break;
             }
-            if !has {
-                entries.push(serde_json::to_value(entry).map_err(invalid)?);
+            if !has || when == When::Absent {
+                if !has {
+                    entries.push(serde_json::to_value(entry).map_err(invalid)?);
+                }
+                bytes = serde_json::to_vec(&index).map_err(invalid)?;
             }
-            let bytes = serde_json::to_vec(&index).map_err(invalid)?;
             if bytes.len() as u64 > MANIFEST_MAX {
                 return Err(too_large(list.to_string(), MANIFEST_MAX));
             }
             let staged = staged(&bytes)?;
+            let meta = digested(meta.clone(), &bytes);
             if store.write_if(&list, staged.path(), &when, &meta)? == Wrote::Written {
                 listed = true;
                 break;
@@ -997,8 +1205,9 @@ impl Registry {
                 Ok(_) => return Err(Error::Unversioned(list.to_string())),
             };
             let there = self.small(&tag, MANIFEST_MAX)?;
-            if !there.is_some_and(|(bytes, over)| !over && bytes == to.bytes) {
-                send(store, &tag, &to.bytes, &meta)?;
+            let same = there.is_some_and(|(bytes, over)| !over && bytes == to.bytes);
+            if !(same && self.says_digest(&tag, &to.bytes)?) {
+                send(store, &tag, &to.bytes, &digested(meta.clone(), &to.bytes))?;
             }
             if store.read_versioned(&list, Some(&version), &mut io::sink())? == Got::Unchanged {
                 return Ok(());
@@ -1050,7 +1259,6 @@ impl Registry {
     /// Work out what publishing the manifest or the index `digest` of the
     /// layout sends: what it names, and then itself.
     fn plan(
-        &self,
         from: &Layout,
         digest: &Digest,
         entry: Option<&Descriptor>,
@@ -1092,7 +1300,7 @@ impl Registry {
                     ));
                 }
                 for entry in &index.manifests {
-                    self.plan(from, &entry.digest, Some(entry), depth + 1, plan)?;
+                    Registry::plan(from, &entry.digest, Some(entry), depth + 1, plan)?;
                 }
             }
         }
@@ -1156,6 +1364,11 @@ impl Registry {
             Some((bytes, false)) => Ok(listed(parsed(&key, &bytes)?)),
         }
     }
+}
+
+/// An index that could not be written as one.
+fn not_an_index(error: &serde_json::Error) -> Error {
+    Error::InvalidManifest("the index of a tag".to_string(), error.to_string())
 }
 
 /// What is under `key` is not a list of what refers to an image.

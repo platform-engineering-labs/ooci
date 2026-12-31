@@ -1,5 +1,5 @@
-//! OCI images in object stores: publish, pull, sign and verify without a
-//! registry server.
+//! OCI images in object stores: build, publish, pull, sign and verify
+//! without a registry server.
 //!
 //! The objects of a store are laid out as the paths of the OCI distribution
 //! API, so that a store that is served over HTTPS is a registry any OCI
@@ -14,6 +14,11 @@
 //!   on a filesystem.
 //! - A [`Registry`] is a store that holds images. It publishes one from a
 //!   layout, and pulls one into a layout.
+//! - An [`Entry`] is one thing in a layer, and [`Layout::add_layer`] makes a
+//!   layer of entries, the same bytes for the same entries. An
+//!   [`ImageBuilder`] makes an image of layers, and [`Layout::add_index`] an
+//!   index of images for several platforms. [`Owners`] says which number a
+//!   user of an image is. [`Layout::save`] writes a layout as a tar.
 //! - A [`Signer`] signs an image that is in a registry, and a [`Trust`] is
 //!   what a signature is verified against: who may sign an image is its
 //!   publisher, the domain its name begins with, as [`opki`] has that
@@ -59,18 +64,29 @@
 //! # }
 //! ```
 
+mod archive;
+pub use archive::SaveOptions;
 mod digest;
 mod envelope;
 mod error;
+mod image;
+mod layer;
 mod layout;
 mod model;
 mod name;
+mod owners;
 mod registry;
 mod sign;
+mod tar;
 
 pub use digest::{Digest, Hasher};
 pub use envelope::{ENVELOPE_MAX, ENVELOPE_MEDIA_TYPE, Envelope, PAYLOAD_MEDIA_TYPE};
 pub use error::{Error, Result};
+pub use image::{CONFIG_MEDIA_TYPE, History, ImageBuilder, ImageConfig};
+pub use layer::{
+    Compression, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE, LAYER_READ_MAX, Layer,
+    LayerOptions, write_layer,
+};
 pub use layout::{Layout, REF_NAME};
 pub use model::{
     Body, Descriptor, Document, Index, MANIFEST_MAX, Manifest, Platform, Platforms, media_type,
@@ -78,10 +94,12 @@ pub use model::{
 pub use name::{Name, Pointer, Reference, Tag};
 pub use opki;
 pub use ostore;
+pub use owners::{OWNERS_FILE_MAX, Owners};
 pub use registry::{
-    BLOB_MEDIA_TYPE, CACHE_IMMUTABLE, CACHE_MUTABLE, INDEX_DEPTH_MAX, JSON_MEDIA_TYPE, Limits,
-    Local, PING_BODY, PING_KEY, PublishOptions, PullOptions, Registry, TAG_LIST_MAX,
-    TAG_LIST_TRIES, blob_key, manifest_key, referrers_key, referrers_tag_key, tags_key,
+    BLOB_MEDIA_TYPE, CACHE_IMMUTABLE, CACHE_MUTABLE, DIGEST_METADATA, INDEX_DEPTH_MAX,
+    JSON_MEDIA_TYPE, Limits, Local, PING_BODY, PING_KEY, PublishOptions, PullOptions, Registry,
+    TAG_LIST_MAX, TAG_LIST_TRIES, blob_key, manifest_key, referrers_key, referrers_tag_key,
+    tags_key,
 };
 pub use sign::{
     EMPTY_MEDIA_TYPE, Rejected, SIGNATURE_ARTIFACT_TYPE, SIGNATURES_MAX, SignOptions, Signature,

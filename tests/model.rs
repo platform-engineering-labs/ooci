@@ -236,7 +236,18 @@ fn a_platform_is_written_and_matched() {
     assert!(p("linux/arm64").matches(&p("linux/arm64")));
     assert!(p("linux/arm/v7").matches(&p("linux/arm/v7")));
     assert!(!p("linux/arm/v7").matches(&p("linux/arm/v6")));
-    assert!(!p("linux/arm/v7").matches(&p("linux/arm")));
+    // arm with no variant is v7, and arm64 of v8 is arm64
+    assert!(p("linux/arm/v7").matches(&p("linux/arm")));
+    assert!(!p("linux/arm/v6").matches(&p("linux/arm")));
+    assert!(p("linux/arm64/v8").matches(&p("linux/arm64")));
+    assert!(p("linux/aarch64").same(&p("linux/arm64/v8")));
+    assert!(!p("linux/arm64").same(&p("linux/arm64/v9")));
+    assert_eq!(p("Linux/x86_64").to_string(), "linux/amd64");
+    // what is made and not read is as it was made, until it is compared
+    let written = Platform::new("linux", "aarch64").variant("v8");
+    assert_eq!(written.to_string(), "linux/aarch64/v8");
+    assert_eq!(written.normalized(), p("linux/arm64"));
+    assert!(written.same(&Platform::new("linux", "arm64")));
     assert!(!p("linux/arm64").matches(&p("linux/amd64")));
     assert!(!p("linux/arm64").matches(&p("darwin/arm64")));
     assert_ne!(Platforms::All, Platforms::Only(vec![]));
