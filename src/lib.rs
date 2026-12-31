@@ -1,4 +1,5 @@
-//! OCI images in object stores: publish and pull without a registry server.
+//! OCI images in object stores: publish, pull, sign and verify without a
+//! registry server.
 //!
 //! The objects of a store are laid out as the paths of the OCI distribution
 //! API, so that a store that is served over HTTPS is a registry any OCI
@@ -13,10 +14,15 @@
 //!   on a filesystem.
 //! - A [`Registry`] is a store that holds images. It publishes one from a
 //!   layout, and pulls one into a layout.
+//! - A [`Signer`] signs an image that is in a registry, and a [`Trust`] is
+//!   what a signature is verified against: who may sign an image is its
+//!   publisher, the domain its name begins with, as [`opki`] has that
+//!   domain. A signature is a Notary Project signature, in an [`Envelope`].
 //!
 //! Stores are read and written through [`ostore`], and each kind of store
 //! is behind a feature of the same name as ostore's: `https`, `s3`, `gcs`
-//! and `azure`. A directory and memory are always there.
+//! and `azure`. A directory and memory are always there. The feature `dns`
+//! is for verifying against what a publisher has in DNS.
 //!
 //! The rules are in `Design.md`.
 //!
@@ -54,22 +60,35 @@
 //! ```
 
 mod digest;
+mod envelope;
 mod error;
 mod layout;
 mod model;
 mod name;
 mod registry;
+mod sign;
 
 pub use digest::{Digest, Hasher};
+pub use envelope::{ENVELOPE_MAX, ENVELOPE_MEDIA_TYPE, Envelope, PAYLOAD_MEDIA_TYPE};
 pub use error::{Error, Result};
 pub use layout::{Layout, REF_NAME};
 pub use model::{
     Body, Descriptor, Document, Index, MANIFEST_MAX, Manifest, Platform, Platforms, media_type,
 };
 pub use name::{Name, Pointer, Reference, Tag};
+pub use opki;
 pub use ostore;
 pub use registry::{
     BLOB_MEDIA_TYPE, CACHE_IMMUTABLE, CACHE_MUTABLE, INDEX_DEPTH_MAX, JSON_MEDIA_TYPE, Limits,
-    Local, PING_BODY, PING_KEY, Registry, TAG_LIST_MAX, TAG_LIST_TRIES, blob_key, manifest_key,
-    tags_key,
+    Local, PING_BODY, PING_KEY, PublishOptions, PullOptions, Registry, TAG_LIST_MAX,
+    TAG_LIST_TRIES, blob_key, manifest_key, referrers_key, referrers_tag_key, tags_key,
 };
+pub use sign::{
+    EMPTY_MEDIA_TYPE, Rejected, SIGNATURE_ARTIFACT_TYPE, SIGNATURES_MAX, SignOptions, Signature,
+    Signed, Signer, THUMBPRINTS, Trust, Verified, certificates, snapshot, verify_envelope,
+};
+
+/// Sign what a descriptor names, and give the envelope of the signature,
+/// with nothing asked of the signer: see [`Registry::sign`] for signing an
+/// image.
+pub use envelope::sign as sign_envelope;

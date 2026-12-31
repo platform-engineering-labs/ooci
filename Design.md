@@ -124,6 +124,8 @@ v2/<publisher>/<repo>/<image>/manifests/<tag>         a manifest or an index
 v2/<publisher>/<repo>/<image>/manifests/sha256:<hex>
 v2/<publisher>/<repo>/<image>/blobs/sha256:<hex>
 v2/<publisher>/<repo>/<image>/tags/list
+v2/<publisher>/<repo>/<image>/referrers/sha256:<hex>  what refers to a manifest or an index
+v2/<publisher>/<repo>/<image>/manifests/sha256-<hex>  the same, under a tag
 ```
 
 So `docker pull registry.example/acme.com/tools/app:1.2.0` reads the same objects that ooci
@@ -138,7 +140,8 @@ reads from `s3://bucket/…` or from `https://registry.example/…`.
   client takes. There is no choosing by `Accept`.
 - **The vectors** are in `testdata/vectors/keys.json`: each case is the `key` of a `manifest`
   of an `image` by its `tag` or its `digest`, of a `blob` by its `digest`, of the list of its
-  `tags`, or of the `ping`.
+  `tags`, of the `ping`, of the list of what refers to a `digest` as `referrers`, and of that
+  list under a tag as `referrers-tag`.
 
 ### What is said of each object
 
@@ -150,10 +153,12 @@ A manifest must be served with its media type: it is set on the object when it i
 | `manifests/<tag>` | the document's own `mediaType` | `no-cache` |
 | `blobs/sha256:<hex>` | `application/octet-stream` | `public, max-age=31536000, immutable` |
 | `tags/list` | `application/json` | `no-cache` |
+| `referrers/sha256:<hex>` | `application/vnd.oci.image.index.v1+json` | `no-cache` |
+| `manifests/sha256-<hex>` | `application/vnd.oci.image.index.v1+json` | `no-cache` |
 | `v2/` | `application/json` | `no-cache` |
 
-What is named by a digest never changes. A tag, the list of tags and the object that answers
-`/v2/` may.
+What is named by a digest never changes. A tag, the list of tags, the list of what refers to
+an image and the object that answers `/v2/` may.
 
 ### The object that answers `/v2/`
 
@@ -289,6 +294,55 @@ what a manifest says is counted against them before anything it names is fetched
   at most for one blob, where what stopped it is the store's `io`. A blob does not change, and
   whatever comes is checked against the digest all the same.
 
+### What refers to an image
+
+A signature, and whatever else is about an image and is not a part of it, is a manifest of its
+own with a `subject` that names the image's manifest or index. It is kept under the image's
+name, by its digest, as anything else is. What the registry API answers for
+`referrers/<digest>` is a file here:
+
+- **`referrers/sha256:<hex>` is an OCI image index** of what refers to the manifest or the
+  index with that digest. Each entry names a manifest, with its `artifactType` and its
+  annotations: the `artifactType` is the manifest's own, or the media type of its
+  configuration where it has none.
+- **The same bytes are under the tag `sha256-<hex>`,** which is what clients fall back to
+  where the referrers path is not there. Both are written, with the media type of an index
+  and `no-cache`.
+- **Read, the list is the first that is there:** `referrers/sha256:<hex>`, and then the tag.
+  With neither, nothing refers to the image. What is not an index is `invalid-manifest`.
+- **What is listed is not trusted for being listed.** Whoever reads a manifest that is listed
+  checks it against the digest and the size the entry says, and checks that its `subject` is
+  the image.
+- **Two writers at once are held apart by conditional writes,** as for the list of tags. The
+  list is read with its version; an entry is added unless one with its digest is there; and
+  the list is written on the condition that it is still the version that was read, or that
+  there is still none. Where there is no list and the tag is there, what the tag has is what
+  the list begins with. After 10 times in a row it is `conflict`: what was written is in the
+  store, and is not listed.
+- **The tag is then given what the list has,** and the list is looked at again: if it was
+  written meanwhile, the tag is given what it has now. So whichever writer is last leaves the
+  two the same.
+- **Written, the list is compact JSON,** with an entry for each manifest in the order they
+  were added. Entries that another tool wrote are kept as they were.
+- **Publishing an image does not touch the list,** unless it is asked to publish what refers
+  to the image as well.
+
+### Moving what refers to an image
+
+- **A pull may take what refers to the image with it.** Each manifest in the list for what the
+  reference names is read, checked against its digest and its size, and must have that image
+  as its `subject`: one that does not is `invalid-manifest`. Its blobs are pulled as an
+  image's are, and all of it counts against the limits of the pull. What refers to a manifest
+  inside an index, and what refers to what refers, is not followed.
+- **In a layout, what refers to an image is listed in `index.json`,** as an entry with no
+  name. An image layout has no list of what refers to what, so it is found again by reading
+  each manifest that `index.json` lists and keeping those whose `subject` is the image.
+- **A publish may send what refers to the image in the layout.** Each is sent as the image
+  is, under its digest, and is then added to the list, before the tag is written.
+- **A pull may be held to a digest.** Where the reference is a tag and names something else
+  by now, it is `digest-mismatch` and nothing is pulled. This is how an image that was
+  verified is pulled by its tag.
+
 ## An image layout
 
 An image on a filesystem is an OCI image layout, as the OCI image-layout specification has it:
@@ -323,6 +377,174 @@ blobs/sha256/<hex>       each manifest, index, configuration and layer
 - **`index.json` is 4 MiB at most,** as a manifest is.
 - **Nothing holds two writers of one layout apart.** A layout is one writer's at a time.
 
+## Signatures
+
+**A signature is a Notary Project signature**, which is the CNCF's: an X.509 chain signs a
+payload that names the image's digest, and it is stored as what refers to the image. The stock
+`notation` verifies what is signed here, and what `notation` signs is verified here.
+
+### The envelope
+
+The envelope is a JWS in the flattened JSON serialization, as the Notary Project's JWS
+envelope specification has it, with one signature.
+
+- **The envelope is a JSON object of `payload`, `protected`, `header` and `signature`,** and
+  nothing else. `payload`, `protected` and `signature` are base64url with no padding.
+- **The payload** is of the media type `application/vnd.cncf.notary.payload.v1+json`:
+  `{"targetArtifact":{"digest":…,"mediaType":…,"size":…}}`, which names the manifest or the
+  index that is signed.
+- **The protected header** has:
+
+  | Header | Value |
+  |---|---|
+  | `alg` | `ES256` |
+  | `cty` | `application/vnd.cncf.notary.payload.v1+json` |
+  | `io.cncf.notary.signingScheme` | `notary.x509` |
+  | `io.cncf.notary.signingTime` | when the signer says it signed: RFC 3339, in UTC, to the second |
+  | `io.cncf.notary.expiry` | when what is signed is no longer to be used, if the signer says so |
+  | `crit` | `io.cncf.notary.signingScheme`, and `io.cncf.notary.expiry` where there is one |
+
+- **The header that is not signed** has `x5c`: the signer's certificate, its issuer's and the
+  root's, in that order, each as base64 of its DER. And `io.cncf.notary.signingAgent`, which
+  is `ooci/<version>`.
+- **The signature** is ECDSA on P-256 with SHA-256 over the ASCII of `protected`, `.` and
+  `payload` as they are in the envelope. It is the 64 bytes `r || s`.
+- **Only ES256 is made.** The standard has ECDSA and RSASSA-PSS, and neither Ed25519 nor RSA
+  PKCS #1 v1.5, so an image is signed with an opki signer whose key is ECDSA P-256. Its
+  issuer and its root may be of any algorithm opki has. A signer of another algorithm is
+  `unsupported-key`.
+
+### The manifest of a signature
+
+- **An OCI image manifest** with `artifactType` `application/vnd.cncf.notary.signature`; the
+  empty configuration, `application/vnd.oci.empty.v1+json`, which is the two bytes `{}`;
+  exactly one layer, of `application/jose+json`, which is the envelope; a `subject` that
+  names the manifest or the index that is signed; and two annotations:
+  `io.cncf.notary.x509chain.thumbprint#S256`, a JSON array, as a string, of the SHA-256 of
+  each certificate of `x5c` in lower case hexadecimal digits, and
+  `org.opencontainers.image.created`, the time of signing.
+- **Read, it may also be as it was written before there was an `artifactType`:** with none,
+  and a configuration whose media type is `application/vnd.cncf.notary.signature`. That is
+  how `notation` 1.3 writes one for a registry that has no referrers API.
+- **The annotations are not read.** They are not signed, and nothing is decided by them.
+
+### Signing
+
+- **What is signed is a digest.** The reference is read once, and the signature is of the
+  manifest or the index it names then.
+- **Who may sign an image is its publisher.** The signer's certificates are of the domain
+  that is the first part of the image's name, or it is `wrong-publisher`. The key is the
+  signer certificate's, the chain is the signer, its issuer and its root, each issued by the
+  next, or it is `invalid-signer`. So is a chain with a certificate that is not valid at the
+  time of signing.
+- **Nothing is written where a signer is refused.**
+- **The order:** the envelope and the empty configuration as blobs, the manifest under its
+  digest, and then the entry in the list of what refers to the image. A reader never finds a
+  signature listed whose parts are missing.
+- **Signing again adds another signature,** as `notation` does. Two envelopes by one key are
+  not the same bytes.
+- **There is no timestamp of a timestamping authority.**
+
+### Whose signature it must be
+
+**Who may sign an image is its publisher.** The image `acme.com/tools/app` is verified against
+the trust of `acme.com` as opki has it: the roots the domain publishes in DNS, and the
+certificates it publishes under them. No trust policy is written by hand, and no directory of
+trusted certificates is read: the name says whose signature is wanted.
+
+- **The certificates in the envelope are not what is trusted.** `x5c` is not signed, and
+  whoever can write the store can write it. Its first certificate is used for one thing: to
+  say which key signed. The key's id is opki's, the SHA-256 of its `SubjectPublicKeyInfo`.
+- **The signer's chain is looked up by that key id in the publisher's trust,** as opki looks
+  one up for a signature of its own: the certificate the publisher has for that key, the
+  issuer that certificate names, and the root the issuer names, which the publisher lists.
+  The signature is then checked under the key of the certificate that was found. A
+  certificate that the publisher no longer publishes does not exist, which is how a signer is
+  withdrawn.
+  - The certificate that was found and the one in the envelope are for the same key, since
+    that is how it was found. They need not be the same bytes: opki names a signer by its
+    key, and a certificate that was renewed for the same key is that signer's.
+- **The trust is one of three:**
+  - *A snapshot* of the publisher's trust, as opki keeps one. Nothing is fetched.
+  - *A lookup:* the chain is resolved in DNS for each signature, with DNSSEC, by opki.
+  - *The roots alone:* the roots are a snapshot's, and the signer's and the issuer's
+    certificates are taken from `x5c` where the snapshot does not have them. This is what a
+    tool that knows nothing of opki does, and it is weaker: a signer that was withdrawn is
+    not found out. So every certificate of the chain must also be valid at the time of
+    verifying, as `notation` asks: `certificate-expired`. A root is never taken from `x5c`.
+- **The chain is held to opki's rules, by opki:** each certificate is of opki's profile for
+  its role, a signer under an issuer under a root; each names the publisher's domain; the
+  root is one the publisher lists; each signature of the chain verifies; and each was valid
+  at the time the signer says it signed, which is not after the verifier's clock by more than
+  five minutes. A certificate that runs out later does not undo what was signed while it was
+  valid.
+
+### Verifying
+
+What is verified is a digest. The reference is read once, and the manifest or the index it
+names then is what the signatures are held to. **What is pulled afterwards is that digest,**
+and not the tag, which may name another by then.
+
+1. **What refers to the image is listed,** and the entries whose `artifactType` is
+   `application/vnd.cncf.notary.signature` are the signatures. With none, the image is
+   `not-signed`. The first 50 are looked at.
+
+For each signature, in this order, and the first that does not hold is why it is refused:
+
+2. **Its manifest** is read and checked against its digest and its size. It is an OCI image
+   manifest that is a signature's, as above, with one layer: `invalid-manifest`. Its
+   `subject` is the image, by digest, size and media type: `wrong-target`. Its layer is
+   `application/jose+json`: `application/cose` is `unsupported-signature`. The layer is 1 MiB
+   at most: `too-large`.
+3. **The envelope** is read and checked against its digest and its size, and is read as an
+   envelope:
+   - `invalid-envelope` for what is not one: JSON that is not an object of the four parts and
+     nothing else; a name that is written twice, at any depth; base64url that is padded, or
+     that is not written the one way there is; no `alg`, `cty`, `crit`, signing scheme or
+     signing time; an `alg` that no signature may have, as `none`, `HS256`, `RS256` and
+     `EdDSA` are; a `crit` that is empty, names a header twice, names `alg`, `cty` or `crit`,
+     names a header that is not there, or does not name the signing scheme; an expiry that
+     `crit` does not name; a time that is not RFC 3339; no `x5c`, or one that is empty or is
+     not base64; a signature that is not 64 bytes.
+   - `unsupported-signature` for one that is an envelope, of a kind that is not verified
+     here: an `alg` of `PS256`, `PS384`, `PS512`, `ES384` or `ES512`; the scheme
+     `notary.x509.signingAuthority`; a `cty` of another payload; a header in `crit` that is
+     not known, as a plugin's is; or a timestamp of a timestamping authority,
+     `io.cncf.notary.timestampSignature`. Nothing says it is not a good signature.
+   - A protected header that is not in `crit` and is not known is passed over, and so is
+     whatever else the header that is not signed has.
+4. **The first certificate of `x5c`** is an opki certificate, or the error is opki's:
+   `certificate`, `profile`. It is of the publisher's domain: `wrong-publisher`.
+5. **The chain** of that certificate's key is found in the publisher's trust and checked, as
+   above. The error is opki's: `trust-domain-mismatch`, `certificate-not-found`, `wrong-role`,
+   `root-not-listed`, `publisher-mismatch`, `chain`, `signed-in-future`,
+   `not-valid-at-signing`, `trust-expired`. With the roots alone, `certificate-expired`.
+6. **The algorithm:** the key of the signer that was found is ECDSA P-256, which is what
+   `ES256` says: `algorithm-mismatch`.
+7. **The signature** verifies over `protected`, `.` and `payload` under that key:
+   `bad-signature`.
+8. **The payload** is read, now that it is known who signed it. It is a JSON object with a
+   `targetArtifact` that has a `mediaType`, a SHA-256 `digest` and a `size`:
+   `invalid-envelope`. They are the image's: `wrong-target`. So a signature that is moved
+   from one image to another, or that stays under a tag that has moved, is not a signature of
+   what it is beside.
+9. **The expiry,** where the signer gave one, is after the verifier's clock:
+   `signature-expired`.
+
+- **One signature that holds is enough.** The image is then its publisher's, and what was
+  verified is given with who signed it: the publisher, the name and the key id of the signer's
+  certificate, when it says it signed, and the digest of the signature. The signatures that
+  did not hold are given with it, each with why.
+- **With none that holds,** each signature is given with why. The code is that reason's where
+  every signature has the same one, and `no-valid-signature` where they differ.
+- **A layout is verified as a store is,** with what `index.json` lists as referring to the
+  image. The name of the image is given by whoever asks, since a layout does not say whose
+  an image is.
+- **The vectors** are in `testdata/vectors/envelopes.json`: each case is an `envelope_b64`,
+  the `image` it is to be a signature of and its `image_name`, a `trust` as opki writes a
+  snapshot, whether that is a `snapshot` or `roots`, the verifier's clock `now`, and `ok` or
+  the code. They are steps 3 to 9. The keys they were signed with are kept nowhere.
+
 ## Errors
 
 Every error has a code, which does not change. What is written of an error is for a person,
@@ -349,11 +571,29 @@ and may.
 | `invalid-tag-list` | the list of an image's tags is not one |
 | `conflict` | the list of tags was changed by another writer 10 times in a row; the tag is published, and not listed |
 | `unversioned` | the store says no version of the list of tags, so it is not changed |
-| `read-only` | a registry that was opened to be read was asked to publish |
+| `read-only` | a registry that was opened to be read was asked to publish or to sign |
+| `invalid-envelope` | bytes are not the envelope of a Notary Project signature |
+| `unsupported-signature` | a signature is of a kind that is not verified here; nothing says it is not a good one |
+| `wrong-target` | a signature is of something else than the image |
+| `wrong-publisher` | a signer is certified for another domain than the publisher of the image |
+| `signature-expired` | the signer said what it signed is not to be used from a time on, and that time has come |
+| `certificate-expired` | with the roots alone, a certificate of the signer's chain is no longer valid |
+| `not-signed` | nothing that refers to an image is a signature |
+| `no-valid-signature` | an image has signatures, none holds, and why differs among them; where it does not, the code is that reason's |
+| `unsupported-key` | a key is not ECDSA P-256, and does not sign an image |
+| `invalid-signer` | a signer's key and its chain do not go together, or the chain is not valid at the time of signing |
 | `io` | reading or writing a file failed; the message names it |
 
 An error of the store's has the code ostore gave it: `invalid-store`, `invalid-key`,
 `access-denied`, `no-credentials`, `unsupported` or `io`.
+
+An error of opki's, of a publisher's trust, of a certificate or of a signature, has the code
+opki gave it. Those a signature is refused with are `certificate`, `profile`,
+`trust-domain-mismatch`, `certificate-not-found`, `wrong-role`, `root-not-listed`,
+`publisher-mismatch`, `chain`, `algorithm-mismatch`, `signed-in-future`,
+`not-valid-at-signing`, `trust-expired` and `bad-signature`, and what a lookup in DNS gives, as
+`no-opki-records`, `lookup`, `bogus` and `unsigned`. Some of opki's codes are also codes here,
+of the same meaning: `invalid-name`, `invalid-digest`, `digest-mismatch` and `io`.
 
 ## Serving a store
 

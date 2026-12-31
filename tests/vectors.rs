@@ -559,7 +559,9 @@ mod keys {
 
     /// A case: the `key` of an object of the `image`. A `manifest` is under
     /// its `tag` or its `digest`, a `blob` under its `digest`, and `tags`
-    /// is the list of the image's tags. `ping` is the object that answers
+    /// is the list of the image's tags. `referrers` is the list of what
+    /// refers to the manifest or the index `digest`, and `referrers-tag`
+    /// the same list under a tag. `ping` is the object that answers
     /// `/v2/`, which is of no image.
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Case {
@@ -648,6 +650,25 @@ mod keys {
                 "",
                 "v2/acme.com/tools/app/tags/list",
             ),
+            // what refers to a manifest or an index, and the same under
+            // the tag that clients fall back to, which has a hyphen where
+            // a digest has a colon
+            case(
+                "what-refers-to-an-image",
+                "referrers",
+                "acme.com/tools/app",
+                "",
+                &digest,
+                &format!("v2/acme.com/tools/app/referrers/sha256:{HEX}"),
+            ),
+            case(
+                "what-refers-to-an-image-under-a-tag",
+                "referrers-tag",
+                "acme.com/tools/app",
+                "",
+                &digest,
+                &format!("v2/acme.com/tools/app/manifests/sha256-{HEX}"),
+            ),
             // it ends with a slash: it is what answers /v2/, and is under
             // the root of the store as every other key is
             case("the-ping", "ping", "", "", "", "v2/"),
@@ -666,6 +687,8 @@ mod keys {
                 },
                 "blob" => blob_key(&name(), &digest()),
                 "tags" => tags_key(&name()),
+                "referrers" => ooci::referrers_key(&name(), &digest()),
+                "referrers-tag" => ooci::referrers_tag_key(&name(), &digest()),
                 "ping" => ooci::PING_KEY.to_string(),
                 other => panic!("{}: {other:?} is no kind of case", case.name),
             };

@@ -6,5 +6,7 @@
 {"name":"a-blob","kind":"blob","image":"acme.com/tools/app","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","key":"v2/acme.com/tools/app/blobs/sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","expect":"ok"},
 {"name":"a-blob-of-another-image","kind":"blob","image":"acme.com/tools/other","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","key":"v2/acme.com/tools/other/blobs/sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","expect":"ok"},
 {"name":"the-list-of-tags","kind":"tags","image":"acme.com/tools/app","key":"v2/acme.com/tools/app/tags/list","expect":"ok"},
+{"name":"what-refers-to-an-image","kind":"referrers","image":"acme.com/tools/app","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","key":"v2/acme.com/tools/app/referrers/sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","expect":"ok"},
+{"name":"what-refers-to-an-image-under-a-tag","kind":"referrers-tag","image":"acme.com/tools/app","digest":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","key":"v2/acme.com/tools/app/manifests/sha256-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","expect":"ok"},
 {"name":"the-ping","kind":"ping","key":"v2/","expect":"ok"}
 ]

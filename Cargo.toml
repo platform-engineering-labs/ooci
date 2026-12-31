@@ -18,6 +18,11 @@ s3 = ["ostore/s3"]
 gcs = ["ostore/gcs"]
 # A registry in a container of Azure Blob Storage.
 azure = ["ostore/azure"]
+# Verifying against what a publisher has in DNS. This brings opki's resolver,
+# which validates DNSSEC and runs on tokio, so it is not on unless it is
+# asked for. Without it an image is verified against a snapshot of a
+# publisher's trust that the caller has.
+dns = ["opki/dns", "dep:tokio"]
 
 [dependencies]
 # The stores: a registry is read and written through this and nothing else.
@@ -29,3 +34,17 @@ sha2 = "0.11.3"
 # The file an object is written to before it takes its name.
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+# Who may sign an image is its publisher: a domain's own X.509 PKI, its keys
+# and its certificates, and the rules a signer's chain is held to. Without
+# its features opki does no I/O.
+opki = { git = "https://github.com/platform-engineering-labs/opki", rev = "78b2dc7d9bc606561512409a20002a9b485aa677", default-features = false }
+# The times in a signature, which opki's rules take.
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+# A signature's envelope is base64url, and the certificates in it base64.
+base64 = "0.23.1"
+# What opki's resolver is driven on, as a store in a bucket drives its
+# client: nothing of ooci's own is asynchronous.
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"], optional = true }
+
+[dev-dependencies]
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "serde"] }

@@ -6,7 +6,7 @@
 
 use crate::{
     Body, Descriptor, Digest, Document, Error, Layout, Name, Platforms, Pointer, Reference, Result,
-    Tag, error::io_at, error::too_large, model::MANIFEST_MAX,
+    Tag, error::io_at, error::too_large, media_type, model::MANIFEST_MAX,
 };
 use ostore::{Got, Meta, ObjectKey, Size, Source, Store, When, Wrote};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,18 @@ pub fn blob_key(name: &Name, digest: &Digest) -> String {
 /// `v2/<name>/tags/list`.
 pub fn tags_key(name: &Name) -> String {
     format!("v2/{name}/tags/list")
+}
+
+/// The key of the list of what refers to the manifest or the index `digest`
+/// of the image `name`: `v2/<name>/referrers/sha256:<hex>`.
+pub fn referrers_key(name: &Name, digest: &Digest) -> String {
+    format!("v2/{name}/referrers/{digest}")
+}
+
+/// The key of the same list under the tag that clients fall back to where
+/// the other is not there: `v2/<name>/manifests/sha256-<hex>`.
+pub fn referrers_tag_key(name: &Name, digest: &Digest) -> String {
+    format!("v2/{name}/manifests/sha256-{}", digest.hex())
 }
 
 /// Which image of a layout is published.
@@ -141,6 +153,52 @@ impl Limits {
             objects: u64::MAX,
         }
     }
+}
+
+/// How an image is pulled.
+///
+/// ```
+/// let mut options = ooci::PullOptions::default();
+/// options.referrers = true;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PullOptions {
+    /// Which platforms of an index are pulled: all of them, where none are
+    /// said.
+    pub platforms: Platforms,
+    /// How much may be fetched: [`Limits::default`], where nothing is said.
+    pub limits: Limits,
+    /// Whether what refers to the image is pulled with it: its signatures,
+    /// and whatever else has it as its subject. It is not, where nothing is
+    /// said.
+    pub referrers: bool,
+    /// The digest that what the reference names must have. A tag that names
+    /// something else by now is [`Error::DigestMismatch`], and nothing is
+    /// pulled. This is how an image that was verified is pulled by its tag:
+    /// with the digest that was verified.
+    pub expect: Option<Digest>,
+}
+
+impl Default for PullOptions {
+    fn default() -> PullOptions {
+        PullOptions {
+            platforms: Platforms::All,
+            limits: Limits::default(),
+            referrers: false,
+            expect: None,
+        }
+    }
+}
+
+/// How an image is published.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublishOptions {
+    /// Whether what refers to the image in the layout is published with it:
+    /// its signatures, and whatever else has it as its subject. It is not,
+    /// where nothing is said.
+    pub referrers: bool,
 }
 
 /// One pull: what it is of, what it may fetch, and what it has counted.
@@ -322,7 +380,7 @@ fn mutable(media_type: &str) -> Meta {
 
 /// That `document` is what `descriptor` says it is: of its size and of its
 /// media type. Its digest was checked when it was read.
-fn agrees(what: &str, document: &Document, descriptor: &Descriptor) -> Result<()> {
+pub(crate) fn agrees(what: &str, document: &Document, descriptor: &Descriptor) -> Result<()> {
     if document.descriptor().size != descriptor.size {
         return Err(Error::SizeMismatch {
             what: what.to_string(),
@@ -398,7 +456,7 @@ impl Registry {
         }
     }
 
-    fn store(&self) -> Result<&dyn Store> {
+    pub(crate) fn store(&self) -> Result<&dyn Store> {
         match &self.held {
             Held::Store(store) => Ok(store.as_ref()),
             Held::Source(_) => Err(Error::ReadOnly),
@@ -462,7 +520,7 @@ impl Registry {
     }
 
     /// The manifest or the index a reference names.
-    fn named(&self, reference: &Reference) -> Result<Document> {
+    pub(crate) fn named(&self, reference: &Reference) -> Result<Document> {
         let key = key(manifest_key(reference.name(), reference.pointer()))?;
         self.document(&key, reference.digest(), None)?
             .ok_or_else(|| Error::NotFound(reference.to_string()))
@@ -495,17 +553,46 @@ impl Registry {
         which: &Platforms,
         into: &Layout,
     ) -> Result<Descriptor> {
-        self.pull_within(reference, which, into, &Limits::default())
+        let options = PullOptions {
+            platforms: which.clone(),
+            ..PullOptions::default()
+        };
+        self.pull_with(reference, into, &options)
+    }
+
+    /// Pull what `reference` names into the layout `into`, for the
+    /// platforms `which`, fetching no more than `limits` allow. See
+    /// [`Registry::pull_with`].
+    pub fn pull_within(
+        &self,
+        reference: &Reference,
+        which: &Platforms,
+        into: &Layout,
+        limits: &Limits,
+    ) -> Result<Descriptor> {
+        let options = PullOptions {
+            platforms: which.clone(),
+            limits: limits.clone(),
+            ..PullOptions::default()
+        };
+        self.pull_with(reference, into, &options)
     }
 
     /// Pull what `reference` names into the layout `into`, and give it the
-    /// reference as its name there. Of an index, `which` says the platforms
-    /// that are pulled: the index itself is kept whole, as the bytes it is.
+    /// reference as its name there. Of an index, the options say the
+    /// platforms that are pulled: the index itself is kept whole, as the
+    /// bytes it is.
     ///
     /// The manifests are read first, and what they say is counted against
-    /// `limits` before any blob is asked for: an image that is more than
+    /// the limits before any blob is asked for: an image that is more than
     /// they allow is refused then. A blob is then fetched for no more bytes
     /// than its manifest says it is.
+    ///
+    /// With [`PullOptions::referrers`], what refers to the image is pulled
+    /// as well, and counted with it: each manifest in the store's list of
+    /// what refers to what the reference names, with its blobs. Each is
+    /// listed in the layout's `index.json` with no name, and is found again
+    /// with [`Layout::referrers`].
     ///
     /// Every manifest and blob is checked against its digest and its size as
     /// it is written, beside where it goes, and takes its name only when it
@@ -518,8 +605,10 @@ impl Registry {
     ///
     /// - What [`Registry::resolve`] gives.
     /// - [`Error::TooLarge`] for an image of more objects or more bytes
-    ///   than `limits` allow, or with a blob that is said to be larger than
-    ///   they allow. No blob has been asked for by then.
+    ///   than the limits allow, or with a blob that is said to be larger
+    ///   than they allow. No blob has been asked for by then.
+    /// - [`Error::DigestMismatch`] where the reference names something else
+    ///   than [`PullOptions::expect`] says. Nothing is pulled.
     /// - [`Error::DigestMismatch`] and [`Error::SizeMismatch`] for what is
     ///   not what was said of it. What was pulled before it stays, and the
     ///   name is not given.
@@ -530,20 +619,30 @@ impl Registry {
     /// - [`Error::InvalidManifest`] for a manifest that is not of the media
     ///   type its index says, or for indexes inside indexes more than
     ///   [`INDEX_DEPTH_MAX`] deep.
-    pub fn pull_within(
+    pub fn pull_with(
         &self,
         reference: &Reference,
-        which: &Platforms,
         into: &Layout,
-        limits: &Limits,
+        options: &PullOptions,
     ) -> Result<Descriptor> {
         let document = self.named(reference)?;
+        if let Some(expect) = options
+            .expect
+            .as_ref()
+            .filter(|expect| *expect != document.digest())
+        {
+            return Err(Error::DigestMismatch {
+                what: reference.to_string(),
+                wanted: expect.to_string(),
+                found: document.digest().to_string(),
+            });
+        }
         let mut pull = Pull {
             registry: self,
             reference,
-            which,
+            which: &options.platforms,
             into,
-            limits,
+            limits: &options.limits,
             seen: BTreeSet::new(),
             blobs: Vec::new(),
             objects: 0,
@@ -552,10 +651,36 @@ impl Registry {
         pull.object()?;
         pull.bytes(document.descriptor().size)?;
         pull.survey(&document, 0)?;
+        let mut referrers = Vec::new();
+        if options.referrers {
+            for entry in self.referrers(reference.name(), document.digest())? {
+                if !pull.seen.insert(entry.digest.clone()) {
+                    continue;
+                }
+                pull.object()?;
+                let referrer = pull.child(&entry)?;
+                let subject = match referrer.body() {
+                    Body::Manifest(manifest) => &manifest.subject,
+                    Body::Index(index) => &index.subject,
+                };
+                if subject.as_ref().map(|subject| &subject.digest) != Some(document.digest()) {
+                    let what = format!(
+                        "{}, which is listed as referring to {reference}",
+                        entry.digest
+                    );
+                    return Err(Error::InvalidManifest(what, "it does not".to_string()));
+                }
+                pull.survey(&referrer, 1)?;
+                referrers.push(crate::sign::referring(&referrer));
+            }
+        }
         for blob in &pull.blobs {
             self.take_blob(reference.name(), blob, into)?;
         }
         into.add_document(&document)?;
+        for referrer in &referrers {
+            into.add_referrer(referrer)?;
+        }
         into.set_ref(&reference.to_string(), document.descriptor())?;
         Ok(document.descriptor().clone())
     }
@@ -626,6 +751,30 @@ impl Registry {
     /// - [`Error::Unversioned`] where the store says no version of the
     ///   list.
     pub fn publish(&self, from: &Layout, what: Local<'_>, as_: &Reference) -> Result<Descriptor> {
+        self.publish_with(from, what, as_, &PublishOptions::default())
+    }
+
+    /// Publish the image `what` of the layout `from` as `as_`, as
+    /// [`Registry::publish`] does.
+    ///
+    /// With [`PublishOptions::referrers`], what refers to the image in the
+    /// layout is published with it: each is sent as the image is, under its
+    /// digest, and is then added to the store's list of what refers to the
+    /// image, before the tag is written. So an image that was pulled with
+    /// its signatures is published with them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Registry::publish`], and [`Error::Conflict`] where the list of
+    /// what refers to the image was changed by another writer
+    /// [`TAG_LIST_TRIES`] times in a row.
+    pub fn publish_with(
+        &self,
+        from: &Layout,
+        what: Local<'_>,
+        as_: &Reference,
+        options: &PublishOptions,
+    ) -> Result<Descriptor> {
         let store = self.store()?;
         let name = as_.name();
         let root = match what {
@@ -647,6 +796,16 @@ impl Registry {
         }
         let mut plan = Plan::default();
         self.plan(from, &root, None, 0, &mut plan)?;
+        let Some(document) = plan.documents.last().cloned() else {
+            return Err(Error::NotFound(root.to_string()));
+        };
+        let mut referrers = Vec::new();
+        if options.referrers {
+            for entry in from.referrers(&root)? {
+                self.plan(from, &entry.digest, Some(&entry), 0, &mut plan)?;
+                referrers.push(entry);
+            }
+        }
 
         for blob in &plan.blobs {
             let key = key(blob_key(name, &blob.digest))?;
@@ -671,20 +830,11 @@ impl Registry {
             store.write(&key, &path, &immutable(BLOB_MEDIA_TYPE))?;
         }
         for document in &plan.documents {
-            let pointer = Pointer::Digest(document.digest().clone());
-            let key = key(manifest_key(name, &pointer))?;
-            if store.size(&key)? != Size::Known(document.descriptor().size) {
-                send(
-                    store,
-                    &key,
-                    document.bytes(),
-                    &immutable(document.media_type()),
-                )?;
-            }
+            self.send_document(store, name, document)?;
         }
-        let Some(document) = plan.documents.last() else {
-            return Err(Error::NotFound(root.to_string()));
-        };
+        for referrer in &referrers {
+            self.refer(store, name, &root, referrer)?;
+        }
         self.ping(store)?;
         if let Some(tag) = as_.tag() {
             let key = key(manifest_key(name, as_.pointer()))?;
@@ -700,6 +850,170 @@ impl Registry {
             self.list(store, name, tag)?;
         }
         Ok(document.descriptor().clone())
+    }
+
+    /// Write `bytes` as a blob of the image `name`, unless the store has it.
+    pub(crate) fn send_blob(&self, store: &dyn Store, name: &Name, bytes: &[u8]) -> Result<()> {
+        let key = key(blob_key(name, &Digest::of(bytes)))?;
+        match store.size(&key)? == Size::Known(bytes.len() as u64) {
+            true => Ok(()),
+            false => send(store, &key, bytes, &immutable(BLOB_MEDIA_TYPE)),
+        }
+    }
+
+    /// Write `document` under its digest, as a manifest or an index of the
+    /// image `name`, unless the store has it.
+    pub(crate) fn send_document(
+        &self,
+        store: &dyn Store,
+        name: &Name,
+        document: &Document,
+    ) -> Result<()> {
+        let pointer = Pointer::Digest(document.digest().clone());
+        let key = key(manifest_key(name, &pointer))?;
+        match store.size(&key)? == Size::Known(document.descriptor().size) {
+            true => Ok(()),
+            false => send(
+                store,
+                &key,
+                document.bytes(),
+                &immutable(document.media_type()),
+            ),
+        }
+    }
+
+    /// What refers to the manifest or the index `digest` of the image
+    /// `name`: the entries of the store's list of them, each with its kind
+    /// and its annotations. The list is read from
+    /// `referrers/sha256:<hex>`, and from the tag `sha256-<hex>` where that
+    /// is not there. With neither, nothing refers to it.
+    ///
+    /// What is listed is not checked here: whoever reads a manifest that is
+    /// listed checks it against its digest.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidManifest`] where the list is not an index, and what
+    /// [`Document::parse`] gives.
+    pub fn referrers(&self, name: &Name, digest: &Digest) -> Result<Vec<Descriptor>> {
+        for text in [referrers_key(name, digest), referrers_tag_key(name, digest)] {
+            let key = key(text)?;
+            if let Some(document) = self.document(&key, None, None)? {
+                return match document.body() {
+                    Body::Index(index) => Ok(index.manifests.clone()),
+                    Body::Manifest(_) => Err(not_a_list(&key)),
+                };
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Add `entry` to the list of what refers to the manifest or the index
+    /// `subject` of the image `name`, if it is not in it, and see that the
+    /// tag `sha256-<hex>` has the same list. The list is written on the
+    /// condition that it is still the version that was read, as the list of
+    /// tags is.
+    pub(crate) fn refer(
+        &self,
+        store: &dyn Store,
+        name: &Name,
+        subject: &Digest,
+        entry: &Descriptor,
+    ) -> Result<()> {
+        let list = key(referrers_key(name, subject))?;
+        let tag = key(referrers_tag_key(name, subject))?;
+        let meta = mutable(media_type::OCI_INDEX);
+        let invalid =
+            |error: serde_json::Error| Error::InvalidManifest(list.to_string(), error.to_string());
+        let mut listed = false;
+        for _ in 0..TAG_LIST_TRIES {
+            let mut to = Capped::new(MANIFEST_MAX);
+            let when = match store.read_versioned(&list, None, &mut to) {
+                Err(_) if to.over => return Err(too_large(list.to_string(), MANIFEST_MAX)),
+                Err(error) => return Err(error.into()),
+                Ok(Got::Missing) => When::Absent,
+                Ok(Got::Found(Some(version))) => When::Is(version),
+                Ok(Got::Found(None) | Got::Unchanged) => {
+                    return Err(Error::Unversioned(list.to_string()));
+                }
+            };
+            // where there is no list and another tool wrote the tag, what
+            // the tag has is what the list begins with
+            let current = match when {
+                When::Is(_) => Some(to.bytes),
+                When::Absent => self
+                    .small(&tag, MANIFEST_MAX)?
+                    .filter(|(_, over)| !over)
+                    .map(|(bytes, _)| bytes),
+            };
+            let mut index: serde_json::Value = match current {
+                None => serde_json::json!({
+                    "schemaVersion": 2,
+                    "mediaType": media_type::OCI_INDEX,
+                    "manifests": [],
+                }),
+                Some(bytes) => {
+                    if Document::parse(bytes.clone())?.as_index().is_none() {
+                        return Err(not_a_list(&list));
+                    }
+                    serde_json::from_slice(&bytes).map_err(invalid)?
+                }
+            };
+            let entries = index["manifests"]
+                .as_array_mut()
+                .ok_or_else(|| not_a_list(&list))?;
+            let has = entries
+                .iter()
+                .any(|has| has["digest"].as_str() == Some(entry.digest.as_str()));
+            if has && when != When::Absent {
+                listed = true;
+                break;
+            }
+            if !has {
+                entries.push(serde_json::to_value(entry).map_err(invalid)?);
+            }
+            let bytes = serde_json::to_vec(&index).map_err(invalid)?;
+            if bytes.len() as u64 > MANIFEST_MAX {
+                return Err(too_large(list.to_string(), MANIFEST_MAX));
+            }
+            let staged = staged(&bytes)?;
+            if store.write_if(&list, staged.path(), &when, &meta)? == Wrote::Written {
+                listed = true;
+                break;
+            }
+        }
+        if !listed {
+            return Err(Error::Conflict(list.to_string(), TAG_LIST_TRIES));
+        }
+        // The tag is given what the list has, and the list is then looked
+        // at again: if another wrote it meanwhile, the tag may have what it
+        // had before, and is given what it has now.
+        for _ in 0..TAG_LIST_TRIES {
+            let mut to = Capped::new(MANIFEST_MAX);
+            let version = match store.read_versioned(&list, None, &mut to) {
+                Err(_) if to.over => return Err(too_large(list.to_string(), MANIFEST_MAX)),
+                Err(error) => return Err(error.into()),
+                Ok(Got::Found(Some(version))) => version,
+                Ok(_) => return Err(Error::Unversioned(list.to_string())),
+            };
+            let there = self.small(&tag, MANIFEST_MAX)?;
+            if !there.is_some_and(|(bytes, over)| !over && bytes == to.bytes) {
+                send(store, &tag, &to.bytes, &meta)?;
+            }
+            if store.read_versioned(&list, Some(&version), &mut io::sink())? == Got::Unchanged {
+                return Ok(());
+            }
+        }
+        Err(Error::Conflict(tag.to_string(), TAG_LIST_TRIES))
+    }
+
+    /// What the image `name` has in the store, for a signature of it to be
+    /// read from.
+    pub(crate) fn content<'a>(&'a self, name: &'a Name) -> Within<'a> {
+        Within {
+            registry: self,
+            name,
+        }
     }
 
     /// See that the object that answers `/v2/` is there, once: it is written
@@ -840,6 +1154,66 @@ impl Registry {
             None => Ok(Vec::new()),
             Some((_, true)) => Err(too_large(key.to_string(), TAG_LIST_MAX)),
             Some((bytes, false)) => Ok(listed(parsed(&key, &bytes)?)),
+        }
+    }
+}
+
+/// What is under `key` is not a list of what refers to an image.
+fn not_a_list(key: &ObjectKey) -> Error {
+    let why = "it is not an index of what refers to an image";
+    Error::InvalidManifest(key.to_string(), why.to_string())
+}
+
+/// The objects of one image of a registry.
+pub(crate) struct Within<'a> {
+    registry: &'a Registry,
+    name: &'a Name,
+}
+
+impl crate::sign::Content for Within<'_> {
+    fn referrers(&self, digest: &Digest) -> Result<Vec<Descriptor>> {
+        self.registry.referrers(self.name, digest)
+    }
+
+    fn manifest(&self, entry: &Descriptor) -> Result<Document> {
+        let pointer = Pointer::Digest(entry.digest.clone());
+        let key = key(manifest_key(self.name, &pointer))?;
+        let document = self
+            .registry
+            .document(&key, Some(&entry.digest), Some(entry.size))?
+            .ok_or_else(|| Error::MissingContent(key.to_string(), "the store".to_string()))?;
+        agrees(&key, &document, entry)?;
+        Ok(document)
+    }
+
+    fn envelope(&self, blob: &Descriptor) -> Result<Vec<u8>> {
+        let key = key(blob_key(self.name, &blob.digest))?;
+        let wrong = |found: u64| Error::SizeMismatch {
+            what: key.to_string(),
+            wanted: blob.size,
+            found,
+        };
+        let bytes = match self.registry.small(&key, blob.size)? {
+            None => {
+                return Err(Error::MissingContent(
+                    key.to_string(),
+                    "the store".to_string(),
+                ));
+            }
+            Some((_, true)) => return Err(wrong(blob.size + 1)),
+            Some((bytes, false)) if bytes.len() as u64 != blob.size => {
+                return Err(wrong(bytes.len() as u64));
+            }
+            Some((bytes, false)) => bytes,
+        };
+        let found = Digest::of(&bytes);
+        match found == blob.digest {
+            true => Ok(bytes),
+            false => Err(Error::DigestMismatch {
+                what: key.to_string(),
+                wanted: blob.digest.to_string(),
+                found: found.to_string(),
+            }),
         }
     }
 }

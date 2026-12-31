@@ -13,11 +13,13 @@
 
 mod common;
 
+use common::signing::{NOW, Pki, SIGNED};
 use common::{k, multi, same_blobs};
+use ooci::opki::Algorithm;
 use ooci::ostore::{
     self, Got, Meta, Object, ObjectKey, Prefix, Size, Source, Store, Tag, When, Wrote,
 };
-use ooci::{Layout, Local, Platforms, Reference, Registry, media_type};
+use ooci::{Layout, Local, Platforms, PullOptions, Reference, Registry, Trust, media_type};
 use std::{
     io::Write,
     path::Path,
@@ -99,6 +101,11 @@ impl Drop for Emptied {
             let _ = self.0.delete(&object.key);
         }
     }
+}
+
+/// Every object of a store.
+fn list_all(store: &Emptied) -> Vec<Object> {
+    store.0.list(&Prefix::all()).unwrap()
 }
 
 /// What S3 has for the `Cache-Control` and the `Content-Type` of the object
@@ -251,6 +258,74 @@ fn an_index_is_published_to_a_bucket_and_pulled_from_it() {
     assert_eq!(*writes.lock().unwrap(), Vec::<String>::new());
     assert_eq!(list(), listed);
     drop(another);
+
+    // signed, the signature is beside the image as what refers to it: the
+    // list, and the same list under the tag clients fall back to, each an
+    // index that may change
+    let pki = Pki::new("acme.com", Algorithm::EcdsaP256);
+    let signature = registry.sign(&reference, &pki.signer(), SIGNED).unwrap();
+    let name = reference.name();
+    let list = ooci::referrers_key(name, &index.digest);
+    let tag = ooci::referrers_tag_key(name, &index.digest);
+    assert_eq!(list, format!("{app}/referrers/{}", index.digest));
+    assert_eq!(
+        tag,
+        format!("{app}/manifests/sha256-{}", index.digest.hex())
+    );
+    let read = |key: &str| {
+        let mut bytes = Vec::new();
+        assert!(store.0.read(&k(key), &mut bytes).unwrap(), "{key}");
+        bytes
+    };
+    for key in [&list, &tag] {
+        let said = said_of(&format!("{url}/{key}"));
+        assert_eq!(
+            said,
+            ("no-cache".to_string(), media_type::OCI_INDEX.to_string())
+        );
+    }
+    assert_eq!(read(&list), read(&tag));
+    let listed: serde_json::Value = serde_json::from_slice(&read(&list)).unwrap();
+    assert_eq!(listed["manifests"], serde_json::json!([signature]));
+    let by_digest = format!("{app}/manifests/{}", signature.digest);
+    let said = said_of(&format!("{url}/{by_digest}"));
+    assert_eq!(
+        said,
+        (immutable.to_string(), media_type::OCI_MANIFEST.to_string())
+    );
+    // the envelope, the empty configuration, the manifest, the list and
+    // the tag
+    assert_eq!(list_all(&store).len(), 11 + 5);
+
+    // verified through another registry, opened to be read, and pulled with
+    // the signature into a layout that is verified with no store
+    let trust = Trust::snapshot(pki.trust(NOW));
+    let reading = Registry::open_source(&url).unwrap();
+    let verified = reading.verify(&reference, &trust, NOW).unwrap();
+    assert_eq!(verified.descriptor, index);
+    assert_eq!(verified.signatures.len(), 1);
+    assert_eq!(verified.signatures[0].digest, signature.digest);
+    assert_eq!(verified.signatures[0].by.name(), "images");
+    let mut options = PullOptions::default();
+    options.referrers = true;
+    options.expect = Some(verified.descriptor.digest.clone());
+    let signed = Layout::create(made.dir.path().join("signed")).unwrap();
+    reading.pull_with(&reference, &signed, &options).unwrap();
+    let on_disk = signed
+        .verify_image(Local::Digest(&index.digest), name, &trust, NOW)
+        .unwrap();
+    assert_eq!(on_disk.signatures[0].digest, signature.digest);
+    // signed again, there are two
+    registry.sign(&reference, &pki.signer(), SIGNED).unwrap();
+    assert_eq!(
+        reading
+            .verify(&reference, &trust, NOW)
+            .unwrap()
+            .signatures
+            .len(),
+        2
+    );
+    assert_eq!(read(&list), read(&tag));
 
     // what the test wrote is deleted
     drop(registry);

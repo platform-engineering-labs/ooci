@@ -364,6 +364,57 @@ impl Layout {
         self.place(INDEX_JSON, index.to_string().as_bytes())
     }
 
+    /// What refers to the manifest or the index `digest`: each manifest or
+    /// index that `index.json` lists and that the layout has, whose
+    /// `subject` is that digest. Each is given with its kind and its
+    /// annotations, as a store's list of what refers to an image has it.
+    ///
+    /// An image layout has no list of what refers to what: this is how a
+    /// signature that was pulled with an image is found again.
+    pub fn referrers(&self, digest: &Digest) -> Result<Vec<Descriptor>> {
+        let mut found: Vec<Descriptor> = Vec::new();
+        for entry in self.index()? {
+            // what is listed and is not there, or is no manifest, refers
+            // to nothing
+            let Ok(document) = self.document(&entry.digest) else {
+                continue;
+            };
+            let subject = match document.body() {
+                crate::Body::Manifest(manifest) => &manifest.subject,
+                crate::Body::Index(index) => &index.subject,
+            };
+            let refers = subject
+                .as_ref()
+                .is_some_and(|subject| subject.digest == *digest);
+            if refers && !found.iter().any(|has| has.digest == entry.digest) {
+                found.push(crate::sign::referring(&document));
+            }
+        }
+        Ok(found)
+    }
+
+    /// List what `descriptor` names in `index.json`, with no name, unless
+    /// it is listed: so that what refers to an image is found again.
+    pub(crate) fn add_referrer(&self, descriptor: &Descriptor) -> Result<()> {
+        if self
+            .index()?
+            .iter()
+            .any(|entry| entry.digest == descriptor.digest)
+        {
+            return Ok(());
+        }
+        let path = self.root.join(INDEX_JSON);
+        let invalid = |error: serde_json::Error| self.bad(&format!("index.json: {error}"));
+        let mut index: Value = serde_json::from_slice(&self.small(&path)?).map_err(invalid)?;
+        let entry = serde_json::to_value(descriptor).map_err(invalid)?;
+        index
+            .get_mut("manifests")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| self.bad("index.json has no manifests"))?
+            .push(entry);
+        self.place(INDEX_JSON, index.to_string().as_bytes())
+    }
+
     /// A file beside the blobs, to write one to before it takes its name.
     /// No more than `limit` bytes are taken.
     pub(crate) fn stage(&self, limit: u64) -> Result<Staged> {
@@ -477,5 +528,49 @@ impl Write for Staged {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+impl crate::sign::Content for Layout {
+    fn referrers(&self, digest: &Digest) -> Result<Vec<Descriptor>> {
+        Layout::referrers(self, digest)
+    }
+
+    fn manifest(&self, entry: &Descriptor) -> Result<Document> {
+        let path = self.blob_path(&entry.digest).display().to_string();
+        let document = match self.document(&entry.digest) {
+            Err(Error::NotFound(path)) => {
+                return Err(Error::MissingContent(path, self.root.display().to_string()));
+            }
+            found => found?,
+        };
+        crate::registry::agrees(&path, &document, entry)?;
+        Ok(document)
+    }
+
+    fn envelope(&self, blob: &Descriptor) -> Result<Vec<u8>> {
+        let path = self.blob_path(&blob.digest);
+        let what = path.display().to_string();
+        match self.size(&blob.digest)? {
+            None => return Err(Error::MissingContent(what, self.root.display().to_string())),
+            Some(found) if found != blob.size => {
+                return Err(Error::SizeMismatch {
+                    what,
+                    wanted: blob.size,
+                    found,
+                });
+            }
+            Some(_) => {}
+        }
+        let bytes = self.small(&path)?;
+        let found = Digest::of(&bytes);
+        match found == blob.digest {
+            true => Ok(bytes),
+            false => Err(Error::DigestMismatch {
+                what,
+                wanted: blob.digest.to_string(),
+                found: found.to_string(),
+            }),
+        }
     }
 }

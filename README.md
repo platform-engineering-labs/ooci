@@ -24,11 +24,17 @@ in [testdata/vectors](testdata/vectors). What is decided and not built yet is in
 - **Pulling** an image from a store into a layout, whole or for chosen platforms, with every
   manifest and blob checked against its digest and its size, and within limits on how much
   an image may make a pull fetch.
+- **Signing and verifying.** A signature is a Notary Project signature, made with an
+  [opki](https://github.com/platform-engineering-labs/opki) signer and kept beside the image,
+  so the stock `notation` verifies it. Who may sign an image is its publisher: an image is
+  verified against the trust of the domain its name begins with, with no trust policy to
+  write. An image is moved through a layout with its signatures, and verified there with no
+  store.
 - **Stores:** a directory and memory always; S3, Google Cloud Storage and Azure Blob Storage
   to publish to and pull from, and HTTPS to pull from, each behind a feature.
 
-Not built yet: signing and verifying, packing layers from files, adding a platform to an
-index that is published, and copying blobs between images inside a store.
+Not built yet: packing layers from files, adding a platform to an index that is published,
+and copying blobs between images inside a store.
 
 ## Stores
 
@@ -43,7 +49,9 @@ read and written through [ostore](https://github.com/platform-engineering-labs/o
 | `https://host/path` | a server, which is pulled from and not published to | `https` |
 | `file:///path`, or a path | a directory | always there |
 
-No feature is on by default, and nothing is compiled for a store that is not asked for.
+No feature is on by default, and nothing is compiled for a store that is not asked for. The
+feature `dns` is for verifying against what a publisher has in DNS: it brings opki's
+resolver.
 
 ```toml
 [dependencies]
@@ -81,6 +89,48 @@ fn main() -> ooci::Result<()> {
     Ok(())
 }
 ```
+
+### Signing and verifying
+
+```rust
+use ooci::{PullOptions, Layout, Reference, Registry, Signer, Trust};
+use time::OffsetDateTime;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let reference: Reference = "acme.com/tools/app:1.2.0".parse()?;
+    let now = OffsetDateTime::now_utc();
+
+    // sign, with a signer of acme.com's opki PKI: its key, which is ECDSA P-256, and
+    // its certificate, its issuer's and the root's, one after another
+    let key = std::fs::read_to_string("pki/signers/images.key.pem")?;
+    let chain = std::fs::read_to_string("chain.pem")?;
+    let registry = Registry::open("s3://my-bucket/registry")?;
+    registry.sign(&reference, &Signer::from_pem(&key, &chain)?, now)?;
+
+    // verify, against what acme.com has in DNS (the `dns` feature), or against a
+    // snapshot of its trust that opki wrote: `Trust::snapshot`
+    let public = Registry::open_source("https://registry.example")?;
+    let verified = public.verify(&reference, &Trust::dns()?, now)?;
+    for signature in &verified.signatures {
+        println!("signed by {} of {}", signature.by.name(), signature.by.publisher);
+    }
+
+    // what was verified is a digest: pull the tag only if it is still that digest,
+    // and take the signatures along
+    let mut options = PullOptions::default();
+    options.expect = Some(verified.descriptor.digest.clone());
+    options.referrers = true;
+    public.pull_with(&reference, &Layout::create("pulled/app")?, &options)?;
+    Ok(())
+}
+```
+
+An image has to be signed by its publisher: `acme.com/tools/app` by a signer whose
+certificates are `acme.com`'s. The rules, and what is checked in what order, are in
+[Design.md](Design.md#signatures).
+
+With `notation`, the same signature is verified with the publisher's roots in a trust store,
+which `opki dns resolve --roots-pem` writes.
 
 Every error has a code, `Error::code()`, which does not change. They are listed in
 [Design.md](Design.md#errors).
@@ -120,7 +170,12 @@ The test vectors are written by the tests. After changing a case, write them aga
 
 ```sh
 cargo test --test vectors -- --ignored regenerate_vectors
+cargo test --test envelopes -- --ignored regenerate_vectors
 ```
+
+The envelopes are signed with keys that are made by the test and kept nowhere, so that file
+is other bytes each time it is written. `testdata/notation` holds a signature that the stock
+`notation` 1.3.2 made, with the certificates of its signer and no key.
 
 The test that reaches S3 is ignored unless it is asked for. It takes a place it may write to,
 uses a path of its own under it, and deletes what it wrote. It asks the `aws` command what S3

@@ -46,6 +46,8 @@ jobs:
       - run: cargo clippy --all-targets --features s3 -- -D warnings
       - run: cargo clippy --all-targets --features gcs -- -D warnings
       - run: cargo clippy --all-targets --features azure -- -D warnings
+      # verifying against what a publisher has in DNS
+      - run: cargo clippy --all-targets --features dns -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:

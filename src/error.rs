@@ -88,7 +88,13 @@ pub enum Error {
     /// about to be written. The image and its tag are published: the list
     /// does not have the tag yet. Holds the key of the list, and how many
     /// times it was tried.
-    #[error("{0} was changed by another writer {1} times in a row, and does not list the tag yet")]
+    ///
+    /// The same is given of the list of what refers to an image, where a
+    /// signature is written: the signature is in the store, and is not
+    /// listed.
+    #[error(
+        "{0} was changed by another writer {1} times in a row, and does not list what was written yet"
+    )]
     Conflict(String, u32),
     /// The store does not say which version of an object it has, so the list
     /// of tags cannot be changed without losing what another may have
@@ -98,6 +104,58 @@ pub enum Error {
     /// A registry that was opened to be read was asked to publish.
     #[error("the registry was opened to be read, and is not written")]
     ReadOnly,
+    /// Bytes are not the envelope of a Notary Project signature, as its JWS
+    /// envelope is written. Holds why.
+    #[error("the envelope of the signature is not one: {0}")]
+    InvalidEnvelope(String),
+    /// A signature is of a kind that is not verified here: another
+    /// algorithm than ES256, a COSE envelope, the signing scheme of a
+    /// signing authority, a timestamp of a timestamping authority, or a
+    /// critical header that is not known. Nothing says it is not a good
+    /// signature. Holds which it was.
+    #[error("the signature is of a kind that is not verified here: {0}")]
+    UnsupportedSignature(String),
+    /// A signature is of something else than the image: what its payload
+    /// names, or the subject of its manifest, is another. Holds the digest
+    /// that was wanted, and the one that was found.
+    #[error("the signature is of {found}, and not of {wanted}")]
+    WrongTarget { wanted: String, found: String },
+    /// A signer is certified for another domain than the publisher of the
+    /// image, which is the first part of its name. Holds the publisher, and
+    /// the domain of the signer.
+    #[error("the signer is certified for {found}, and the image is published by {wanted}")]
+    WrongPublisher { wanted: String, found: String },
+    /// The signer said that what it signed is not to be used from a time
+    /// on, and that time has come. Holds the time.
+    #[error("what was signed is not to be used since {0}")]
+    SignatureExpired(String),
+    /// A certificate of a signer's chain is no longer valid, where the
+    /// chain is the one the signature carries and only the roots are
+    /// trusted. Holds the name of the certificate.
+    #[error("the certificate {0:?} is no longer valid")]
+    CertificateExpired(String),
+    /// Nothing that refers to an image is a signature. Holds the image.
+    #[error("{0} is not signed")]
+    NotSigned(String),
+    /// An image has signatures, and none of them holds. Holds the image,
+    /// and each signature with why it does not. The code is the code of
+    /// that reason where every signature has the same one, and
+    /// `no-valid-signature` where they differ.
+    #[error("none of the signatures of {0} holds{why}", why = reasons(.1))]
+    NoValidSignature(String, Vec<crate::Rejected>),
+    /// A key cannot make a signature of an image: only ECDSA P-256 can.
+    /// Holds the key's algorithm.
+    #[error("a key of {0} does not sign an image: only one of ECDSA P-256 does")]
+    UnsupportedKey(String),
+    /// A signer's key and its chain do not go together, or the chain is not
+    /// valid at the time of signing. Holds why.
+    #[error("the signer cannot sign: {0}")]
+    InvalidSigner(String),
+    /// What opki says of a publisher's trust, of a certificate or of a
+    /// signature. The code is opki's own, as `certificate-not-found`,
+    /// `not-valid-at-signing` and `bad-signature` are.
+    #[error(transparent)]
+    Trust(#[from] opki::Error),
     /// The store failed. The code is the store's own: `invalid-store`,
     /// `invalid-key`, `access-denied`, `no-credentials`, `unsupported` or
     /// `io`.
@@ -137,10 +195,37 @@ impl Error {
             Error::Conflict(..) => "conflict",
             Error::Unversioned(_) => "unversioned",
             Error::ReadOnly => "read-only",
+            Error::InvalidEnvelope(_) => "invalid-envelope",
+            Error::UnsupportedSignature(_) => "unsupported-signature",
+            Error::WrongTarget { .. } => "wrong-target",
+            Error::WrongPublisher { .. } => "wrong-publisher",
+            Error::SignatureExpired(_) => "signature-expired",
+            Error::CertificateExpired(_) => "certificate-expired",
+            Error::NotSigned(_) => "not-signed",
+            Error::NoValidSignature(_, rejected) => {
+                let mut codes = rejected.iter().map(|one| one.error.code());
+                match codes.next() {
+                    Some(first) if codes.all(|code| code == first) => first,
+                    _ => "no-valid-signature",
+                }
+            }
+            Error::UnsupportedKey(_) => "unsupported-key",
+            Error::InvalidSigner(_) => "invalid-signer",
+            Error::Trust(error) => error.code(),
             Error::Store(error) => error.code(),
             Error::Io(_) => "io",
         }
     }
+}
+
+/// Why each signature was refused, as what follows the first line of an
+/// error.
+fn reasons(rejected: &[crate::Rejected]) -> String {
+    let mut text = String::new();
+    for one in rejected {
+        text.push_str(&format!("\n  {}: {}", one.digest, one.error));
+    }
+    text
 }
 
 /// Something that is more bytes than `limit`.

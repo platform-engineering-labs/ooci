@@ -303,3 +303,281 @@ pub fn keys(store: &dyn Store) -> Vec<String> {
         .map(|object| object.key.to_string())
         .collect()
 }
+
+/// What signing is tested with: PKIs that are made here with opki, and
+/// signatures that are written by hand, so that what reads them is not
+/// checked against what wrote them alone.
+pub mod signing {
+    use super::{get, put};
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    use ooci::opki::{Algorithm, Certificate, Domain, DomainTrust, PrivateKey, SigningKey, ca};
+    use ooci::ostore::{Size, Source, Store};
+    use ooci::{Descriptor, Digest, Name, Signer, referrers_key};
+    use serde_json::{Value, json};
+    use time::{OffsetDateTime, macros::datetime};
+
+    /// Certificates start here; signatures are made a day later; the
+    /// verifier's clock is a day after that.
+    pub const ISSUED: OffsetDateTime = datetime!(2026-06-01 00:00:00 UTC);
+    pub const SIGNED: OffsetDateTime = datetime!(2026-06-02 00:00:00 UTC);
+    pub const NOW: OffsetDateTime = datetime!(2026-06-03 00:00:00 UTC);
+
+    /// A domain's PKI: a root, an issuer and a signer, with their keys. No
+    /// key is written anywhere.
+    pub struct Pki {
+        pub domain: Domain,
+        pub issuer_key: PrivateKey,
+        pub signer_key: PrivateKey,
+        pub root: Certificate,
+        pub issuer: Certificate,
+        pub signer: Certificate,
+    }
+
+    pub fn key(algorithm: Algorithm) -> PrivateKey {
+        match algorithm {
+            // 2048 bits keep the tests fast
+            Algorithm::RsaSha256 => PrivateKey::generate_rsa(2048).unwrap(),
+            other => PrivateKey::generate(other).unwrap(),
+        }
+    }
+
+    /// A copy of a key, which is not copied otherwise.
+    pub fn copy(key: &PrivateKey) -> PrivateKey {
+        PrivateKey::from_pkcs8_der(key.to_pkcs8_der()).unwrap()
+    }
+
+    impl Pki {
+        /// A PKI for `domain`, as the plan has one: an Ed25519 root and
+        /// issuer, and a signer named `images` whose key is of `algorithm`.
+        pub fn new(domain: &str, algorithm: Algorithm) -> Pki {
+            let domain: Domain = domain.parse().unwrap();
+            let (root_key, issuer_key) = (key(Algorithm::Ed25519), key(Algorithm::Ed25519));
+            let p = |name: &str| ca::Params::named(name).not_before(ISSUED);
+            let root = ca::root(&domain, &root_key, p("root")).unwrap();
+            let issuer =
+                ca::issuer(&root, &root_key, &issuer_key.public_key_der(), p("issuer")).unwrap();
+            let signer_key = key(algorithm);
+            let public = signer_key.public_key_der();
+            let signer = ca::signer(&issuer, &issuer_key, &public, p("images")).unwrap();
+            Pki {
+                domain,
+                issuer_key,
+                signer_key,
+                root,
+                issuer,
+                signer,
+            }
+        }
+
+        /// Another signer of the same issuer, named `name`, whose
+        /// certificate is valid from `from` for `validity`.
+        pub fn another(
+            &self,
+            name: &str,
+            from: OffsetDateTime,
+            validity: time::Duration,
+        ) -> (PrivateKey, Certificate) {
+            let key = key(Algorithm::EcdsaP256);
+            let params = ca::Params::named(name).not_before(from).validity(validity);
+            let public = key.public_key_der();
+            let certificate = ca::signer(&self.issuer, &self.issuer_key, &public, params).unwrap();
+            (key, certificate)
+        }
+
+        pub fn chain(&self) -> Vec<Certificate> {
+            vec![self.signer.clone(), self.issuer.clone(), self.root.clone()]
+        }
+
+        /// The chain of another signer of this PKI.
+        pub fn chain_of(&self, signer: &Certificate) -> Vec<Certificate> {
+            vec![signer.clone(), self.issuer.clone(), self.root.clone()]
+        }
+
+        /// The signer, to sign an image with.
+        pub fn signer(&self) -> Signer {
+            Signer::new(copy(&self.signer_key), self.chain()).unwrap()
+        }
+
+        /// A snapshot of the domain's trust as of `now`, with the whole
+        /// chain in it.
+        pub fn trust(&self, now: OffsetDateTime) -> DomainTrust {
+            ooci::snapshot(&self.domain, self.chain(), now)
+        }
+
+        /// A snapshot with the root alone.
+        pub fn roots(&self, now: OffsetDateTime) -> DomainTrust {
+            ooci::snapshot(&self.domain, vec![self.root.clone()], now)
+        }
+    }
+
+    /// The protected header of a signature that was made at `SIGNED`, as
+    /// JSON.
+    pub fn protected() -> Value {
+        json!({
+            "alg": "ES256",
+            "crit": ["io.cncf.notary.signingScheme"],
+            "cty": "application/vnd.cncf.notary.payload.v1+json",
+            "io.cncf.notary.signingScheme": "notary.x509",
+            "io.cncf.notary.signingTime": "2026-06-02T00:00:00Z",
+        })
+    }
+
+    /// The payload of a signature of `image`, as JSON.
+    pub fn payload(image: &Descriptor) -> Value {
+        json!({ "targetArtifact": {
+            "digest": image.digest,
+            "mediaType": image.media_type,
+            "size": image.size,
+        }})
+    }
+
+    /// The certificates `chain` as the `x5c` of a header.
+    pub fn x5c(chain: &[Certificate]) -> Value {
+        let each = |certificate: &Certificate| STANDARD.encode(certificate.to_der());
+        Value::from(chain.iter().map(each).collect::<Vec<_>>())
+    }
+
+    /// The parts of an envelope, before they are put together.
+    pub struct Parts {
+        /// The protected header, as it is before it is encoded.
+        pub protected: String,
+        /// The payload, as it is before it is encoded.
+        pub payload: String,
+        /// The header that is not signed, as JSON text.
+        pub header: String,
+        /// The signature.
+        pub signature: Vec<u8>,
+    }
+
+    impl Parts {
+        /// A signature by `key`, whose chain is `chain`, over the protected
+        /// header `protected` and the payload `payload`, both as the text
+        /// they are.
+        pub fn signed(
+            key: &PrivateKey,
+            chain: &[Certificate],
+            protected: &str,
+            payload: &str,
+        ) -> Parts {
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(protected),
+                URL_SAFE_NO_PAD.encode(payload)
+            );
+            Parts {
+                protected: protected.to_string(),
+                payload: payload.to_string(),
+                header: json!({ "x5c": x5c(chain) }).to_string(),
+                signature: key.sign(input.as_bytes()).unwrap(),
+            }
+        }
+
+        /// A signature of `image` by `pki`'s signer, as a signer makes one.
+        pub fn of(pki: &Pki, image: &Descriptor) -> Parts {
+            let (protected, payload) = (protected().to_string(), payload(image).to_string());
+            Parts::signed(&pki.signer_key, &pki.chain(), &protected, &payload)
+        }
+
+        /// The envelope the parts make.
+        pub fn envelope(&self) -> Vec<u8> {
+            format!(
+                r#"{{"payload":"{}","protected":"{}","header":{},"signature":"{}"}}"#,
+                URL_SAFE_NO_PAD.encode(&self.payload),
+                URL_SAFE_NO_PAD.encode(&self.protected),
+                self.header,
+                URL_SAFE_NO_PAD.encode(&self.signature)
+            )
+            .into_bytes()
+        }
+    }
+
+    /// Write the envelope `envelope` to `store` as a signature of `image`,
+    /// which is an image named `name`: its blobs, its manifest, and an
+    /// entry in the list of what refers to the image. Gives what names the
+    /// manifest. `legacy` writes the manifest as it was written before
+    /// there was an `artifactType`, which is how `notation` 1.3 writes it.
+    pub fn attach(
+        store: &dyn Store,
+        name: &Name,
+        image: &Descriptor,
+        envelope: &[u8],
+        legacy: bool,
+    ) -> Descriptor {
+        let kind = "application/vnd.cncf.notary.signature";
+        let empty = "application/vnd.oci.empty.v1+json";
+        let blob = |bytes: &[u8]| {
+            let digest = Digest::of(bytes);
+            put(store, &format!("v2/{name}/blobs/{digest}"), bytes);
+            digest
+        };
+        let mut manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": if legacy { kind } else { empty },
+                "digest": blob(b"{}"),
+                "size": 2,
+            },
+            "layers": [{
+                "mediaType": "application/jose+json",
+                "digest": blob(envelope),
+                "size": envelope.len(),
+            }],
+            "subject": {
+                "mediaType": image.media_type,
+                "digest": image.digest,
+                "size": image.size,
+            },
+            "annotations": { "io.cncf.notary.x509chain.thumbprint#S256": "[]" },
+        });
+        if !legacy {
+            manifest["artifactType"] = kind.into();
+        }
+        attach_manifest(store, name, image, manifest.to_string().as_bytes())
+    }
+
+    /// Write `manifest` to `store` under its digest, and list it as
+    /// referring to `image`, as a signature.
+    pub fn attach_manifest(
+        store: &dyn Store,
+        name: &Name,
+        image: &Descriptor,
+        manifest: &[u8],
+    ) -> Descriptor {
+        let digest = Digest::of(manifest);
+        put(store, &format!("v2/{name}/manifests/{digest}"), manifest);
+        let mut entry = Descriptor::new(
+            "application/vnd.oci.image.manifest.v1+json",
+            digest,
+            manifest.len() as u64,
+        );
+        entry.artifact_type = Some("application/vnd.cncf.notary.signature".to_string());
+        list(store, name, image, &entry);
+        entry
+    }
+
+    /// Add `entry` to the list of what refers to `image` in `store`.
+    pub fn list(store: &dyn Store, name: &Name, image: &Descriptor, entry: &Descriptor) {
+        let key = referrers_key(name, &image.digest);
+        let source: &dyn Source = store;
+        let mut index = match store.size(&super::k(&key)).unwrap() {
+            Size::Missing => json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [],
+            }),
+            _ => serde_json::from_slice(&get(source, &key)).unwrap(),
+        };
+        let entries = index["manifests"].as_array_mut().unwrap();
+        entries.push(serde_json::to_value(entry).unwrap());
+        put(store, &key, index.to_string().as_bytes());
+    }
+
+    /// A snapshot of `domain`'s trust that is made of `certificates`.
+    pub fn trust_of(domain: &Domain, certificates: Vec<Certificate>) -> DomainTrust {
+        ooci::snapshot(domain, certificates, NOW)
+    }
+}

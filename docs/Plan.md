@@ -15,8 +15,13 @@ Given 2026-12-31.
   is fetched, the list of tags, and the object at the key `v2/`, which ostore holds as an
   object that is named as a folder. A directory cannot hold it: what serves one answers
   `/v2/` itself.
+- **Built:** signing and verifying, with `referrers/sha256:<hex>` and the tag `sha256-<hex>`,
+  and moving an image through a layout with what refers to it. An image is verified against
+  a snapshot of its publisher's trust, against its roots alone, or against what it has in
+  DNS. It waits on two functions that were added to opki and are not released:
+  `verify_chain` and `Certificate::verify_signature`.
 - **Not built:**
-  - `referrers/sha256:<hex>`, and signing and verifying;
+  - a timestamp of a timestamping authority, and signatures in COSE;
   - packing layers from files, and the tar of a layout;
   - adding a platform to the index of a tag;
   - copying a blob that another image of the store has.
@@ -152,10 +157,24 @@ whose `subject` is the image. opki is an X.509 PKI, so the two fit.
   signature verifies. So **a publisher keeps its roots and issuers, and what it has
   published in DNS, and adds one ECDSA P-256 signer for images.** opki's certificates are
   taken as they are.
-- A timestamp from a timestamping authority is optional in the standard, and is left out at
-  first.
+- **A timestamp from a timestamping authority is a part of its own, to be built** (decided
+  2026-12-31). The standard has it as optional, and ooci neither writes one nor takes a
+  signature that has one. Without one, the stock `notation` verifies a signature only while
+  every certificate of its chain is valid, and an opki signer is valid for a year where
+  nothing else is said: ooci's own verifying, against what a publisher has in DNS or a
+  snapshot of it, judges a certificate at the time of signing and so goes on verifying.
 - To be checked: that opki's signer certificates mark key usage critical, which the standard
   requires, and that opki's library signs the bytes of a JWS as well as a digest.
+- **Checked 2026-12-31:** opki's library signs the bytes of a JWS: `SigningKey::sign` gives the
+  64 bytes `r || s` that ES256 is. A signature that `notation` 1.3.2 made with an opki signer
+  is verified by ooci: it is a fixture of the tests. What ooci signs is in the form `notation`
+  reads, and is listed beside what `notation` wrote in the same index.
+- **How a signer's chain is found** (decided 2026-12-31): by the id of its key in the
+  publisher's trust, as opki finds one, and not by the certificates the signature carries,
+  which are not signed. They say which key signed and nothing more. With a publisher's roots
+  alone, as `notation` has them, the certificates below the root are the signature's, and
+  every one of them must then be valid when the image is verified. The rules are in
+  `Design.md`.
 
 ## Building: Decided 2026-12-31
 
