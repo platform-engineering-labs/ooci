@@ -305,7 +305,10 @@ fn an_image_is_signed_and_verified() {
     assert_eq!(decode("protected"), protected());
     assert_eq!(decode("payload"), payload(&p.image));
     assert_eq!(read["header"]["x5c"], common::signing::x5c(&p.pki.chain()));
-    assert_eq!(read["header"]["io.cncf.notary.signingAgent"], "ooci/0.0.0");
+    assert_eq!(
+        read["header"]["io.cncf.notary.signingAgent"],
+        concat!("ooci/", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(read.as_object().unwrap().len(), 4);
     let parsed = Envelope::parse(&envelope).unwrap();
     assert_eq!(parsed.signing_time(), SIGNED);
