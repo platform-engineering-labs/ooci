@@ -18,16 +18,15 @@ Given 2026-12-31.
 - **Built:** signing and verifying, with `referrers/sha256:<hex>` and the tag `sha256-<hex>`,
   and moving an image through a layout with what refers to it. An image is verified against
   a snapshot of its publisher's trust, against its roots alone, or against what it has in
-  DNS. It waits on two functions that were added to opki and are not released:
-  `verify_chain` and `Certificate::verify_signature`.
-- **Built:** building. A layer from entries, which is the same bytes for the same entries;
+  DNS, using `opki` `v0.7.0`.
+- **Built:** building. A layer from entries, uncompressed or compressed with gzip or zstd,
+  which is the same bytes for the same entries;
   owners that are names, from the image's own `/etc/passwd` and `/etc/group`; an image from
   layers and a configuration, on a base image or on none; an index of several platforms; a
   platform added to a tag in a store, on a condition; a layout as a tar; and blobs copied in
   the store when an image is published.
 - **Not built:**
-  - a timestamp of a timestamping authority, and signatures in COSE;
-  - layers compressed with zstd, made or read.
+  - a timestamp of a timestamping authority, and signatures in COSE.
 - **Open, for the design of Orbital's side:** what a caller that has a list of package files,
   with their owners and their modes, still lacks for an image that runs on a base image.
   Found 2026-12-31, when building was built.

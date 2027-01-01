@@ -84,8 +84,8 @@ pub use envelope::{ENVELOPE_MAX, ENVELOPE_MEDIA_TYPE, Envelope, PAYLOAD_MEDIA_TY
 pub use error::{Error, Result};
 pub use image::{CONFIG_MEDIA_TYPE, History, ImageBuilder, ImageConfig};
 pub use layer::{
-    Compression, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE, LAYER_READ_MAX, Layer,
-    LayerOptions, write_layer,
+    Compression, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE, LAYER_READ_MAX,
+    LAYER_ZSTD_MEDIA_TYPE, Layer, LayerOptions, write_layer,
 };
 pub use layout::{Layout, REF_NAME};
 pub use model::{

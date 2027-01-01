@@ -588,10 +588,12 @@ another implementation must have for the same entries.
 ### Compression
 
 - **A layer is the tar as it is,** of the media type
-  `application/vnd.oci.image.layer.v1.tar`, **or the tar compressed with gzip,**
-  `application/vnd.oci.image.layer.v1.tar+gzip`, which is what is made where nothing is said.
+  `application/vnd.oci.image.layer.v1.tar`, **the tar compressed with gzip,**
+  `application/vnd.oci.image.layer.v1.tar+gzip`, which is what is made where nothing is said,
+  **or the tar compressed with zstd,** `application/vnd.oci.image.layer.v1.tar+zstd`.
 - **The gzip is one member,** whose header has no name, no comment, the time 0 and the
   operating system 255, which is "unknown". It is compressed at level 6.
+- **The zstd is one frame,** compressed at level 3.
 - **The compressed bytes are not held to be the same in another implementation,** or in
   another version of the compressor: only that this one, as it is, makes the same bytes for
   the same tar. What every implementation agrees on is the `diff_id`. So the digest of a
@@ -631,8 +633,8 @@ which number a name is from a base image's `/etc/passwd`.
 - **What is at the path and is a directory or a link is `not-a-file`.** Links are not
   followed.
 - **A layer is checked against its digest before it is read.** It is a tar, or one compressed
-  with gzip, of OCI's media types or Docker's. Another is `unsupported-layer`, and what is not
-  a tar is `invalid-layer`. It is read as ustar, pax, or with GNU's long names.
+  with gzip or zstd, of OCI's media types or Docker's. Another is `unsupported-layer`, and
+  what is not a tar is `invalid-layer`. It is read as ustar, pax, or with GNU's long names.
 - **No more than 64 GiB of a layer is read,** once it is not compressed, and no more of the
   file than the caller says: `too-large`. A few bytes of gzip can be very many.
 
@@ -963,7 +965,7 @@ and may.
 | `invalid-hard-link` | a hard link is to what is not a regular file of the layer that is before it |
 | `not-a-directory` | an entry of a layer is in something that is not a directory |
 | `invalid-layer` | a layer that somebody else made is not a tar that can be read |
-| `unsupported-layer` | a layer is of a media type that is not read: neither a tar nor one compressed with gzip |
+| `unsupported-layer` | a layer is of a media type that is not read: neither a tar nor one compressed with gzip or zstd |
 | `not-a-file` | what is at a path of an image is a directory or a link, where a regular file was asked for |
 | `no-passwd` | a user was asked for by name, and the image has no `/etc/passwd` |
 | `no-group` | a group was asked for by name, and the image has no `/etc/group` |

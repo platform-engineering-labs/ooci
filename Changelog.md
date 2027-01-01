@@ -5,6 +5,9 @@ the version is 0.x, a minor release may change the API.
 
 ## Unreleased
 
+- **Zstd-compressed layers:** `Compression::Zstd` and `LAYER_ZSTD_MEDIA_TYPE` write layers
+  compressed with zstd (`application/vnd.oci.image.layer.v1.tar+zstd`), and `Layout::layer`
+  and `Layout::read_file` read zstd layers (including concatenated frames).
 - **How a store is served in AWS, Google Cloud and Azure** is in `docs/Serving.md`, as each
   was set up and pulled from with Docker, podman, containerd, skopeo, crane and Apple's
   `container`.

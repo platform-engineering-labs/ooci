@@ -174,7 +174,8 @@ pub enum Error {
     #[error("{0} is not a layer that can be read: {1}")]
     InvalidLayer(String, String),
     /// A layer is of a media type that is not read here: it is neither a
-    /// tar nor one that is compressed with gzip. Holds the media type.
+    /// tar nor one that is compressed with gzip or zstd. Holds the media
+    /// type.
     #[error("a layer of the media type {0:?} is not read")]
     UnsupportedLayer(String),
     /// What is at a path of an image is a directory or a link, where a

@@ -21,9 +21,14 @@ use std::{
 pub const LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
 /// The media type of a layer that is compressed with gzip.
 pub const LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+/// The media type of a layer that is compressed with zstd.
+pub const LAYER_ZSTD_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+/// The level a zstd layer is compressed at.
+const ZSTD_LEVEL: i32 = 3;
 /// The most bytes of a layer that somebody else made that are read, once
-/// they are no longer compressed: 64 GiB. A few bytes of gzip can be very
-/// many, and a layer that is more than this is [`Error::TooLarge`].
+/// they are no longer compressed: 64 GiB. A few bytes of compressed data
+/// can be very many, and a layer that is more than this is
+/// [`Error::TooLarge`].
 pub const LAYER_READ_MAX: u64 = 64 * 1024 * 1024 * 1024;
 
 /// The mode of a directory that no entry names, and is there because
@@ -457,6 +462,8 @@ pub enum Compression {
     /// With gzip.
     #[default]
     Gzip,
+    /// With zstd.
+    Zstd,
 }
 
 /// How a layer is made.
@@ -524,17 +531,20 @@ impl<R: Read> Read for Limited<R> {
     }
 }
 
-/// Whether a layer of the media type `media_type` is compressed with gzip,
-/// if it is a layer that is read here.
-fn gzipped(media_type: &str) -> Result<bool> {
+/// How a layer of the media type `media_type` is compressed, if it is a
+/// layer that is read here.
+fn compression(media_type: &str) -> Result<Compression> {
     match media_type {
         LAYER_MEDIA_TYPE
         | "application/vnd.oci.image.layer.nondistributable.v1.tar"
-        | "application/vnd.docker.image.rootfs.diff.tar" => Ok(false),
+        | "application/vnd.docker.image.rootfs.diff.tar" => Ok(Compression::None),
         LAYER_GZIP_MEDIA_TYPE
         | "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
         | "application/vnd.docker.image.rootfs.diff.tar.gzip"
-        | "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip" => Ok(true),
+        | "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip" => Ok(Compression::Gzip),
+        LAYER_ZSTD_MEDIA_TYPE | "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd" => {
+            Ok(Compression::Zstd)
+        }
         other => Err(Error::UnsupportedLayer(other.to_string())),
     }
 }
@@ -546,8 +556,8 @@ impl Layout {
     ///
     /// The tar is the one [`write_layer`] writes, and is the same bytes for
     /// the same entries wherever it is made: its digest is the `diff_id`.
-    /// With gzip, the blob is the same bytes for the same entries as long
-    /// as it is this library that compresses, at the version it is.
+    /// With gzip or zstd, the blob is the same bytes for the same entries
+    /// as long as it is this library that compresses, at the version it is.
     ///
     /// # Errors
     ///
@@ -579,11 +589,23 @@ impl Layout {
                 tar.to.finish().map_err(failed)?;
                 tar.hasher.finish()
             }
+            Compression::Zstd => {
+                let zstd =
+                    zstd::stream::write::Encoder::new(&mut staged, ZSTD_LEVEL).map_err(failed)?;
+                let mut tar = Hashing {
+                    hasher: Hasher::new(),
+                    to: zstd,
+                };
+                write_layer(entries, options.mtime, &mut tar)?;
+                tar.to.finish().map_err(failed)?;
+                tar.hasher.finish()
+            }
         };
         let (digest, size) = staged.finish()?;
         let media_type = match options.compression {
             Compression::None => LAYER_MEDIA_TYPE,
             Compression::Gzip => LAYER_GZIP_MEDIA_TYPE,
+            Compression::Zstd => LAYER_ZSTD_MEDIA_TYPE,
         };
         Ok(Layer {
             descriptor: Descriptor::new(media_type, digest, size),
@@ -598,8 +620,9 @@ impl Layout {
     ///
     /// [`Error::NotFound`] and [`Error::DigestMismatch`] where the layout
     /// does not have the blob as it is named, [`Error::UnsupportedLayer`]
-    /// for a layer that is neither a tar nor one compressed with gzip, and
-    /// [`Error::TooLarge`] for more than [`LAYER_READ_MAX`] bytes.
+    /// for a layer that is neither a tar nor one compressed with gzip or
+    /// zstd, and [`Error::TooLarge`] for more than [`LAYER_READ_MAX`]
+    /// bytes.
     pub fn layer(&self, descriptor: &Descriptor) -> Result<Layer> {
         let mut from = self.open_layer(descriptor)?;
         let mut hasher = Hasher::new();
@@ -617,13 +640,16 @@ impl Layout {
     /// The layer that `descriptor` names, as the tar it is: checked against
     /// its digest first, and then read as what it is under its compression.
     fn open_layer(&self, descriptor: &Descriptor) -> Result<Box<dyn Read>> {
-        let gzipped = gzipped(&descriptor.media_type)?;
+        let kind = compression(&descriptor.media_type)?;
         self.verify(&descriptor.digest)?;
         let path = self.blob_path(&descriptor.digest);
         let file = File::open(&path).map_err(io_at(&path))?;
-        let from: Box<dyn Read> = match gzipped {
-            true => Box::new(flate2::read::MultiGzDecoder::new(file)),
-            false => Box::new(file),
+        let from: Box<dyn Read> = match kind {
+            Compression::None => Box::new(file),
+            Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
+            Compression::Zstd => {
+                Box::new(zstd::stream::read::Decoder::new(file).map_err(io_at(&path))?)
+            }
         };
         Ok(Box::new(Limited {
             from,

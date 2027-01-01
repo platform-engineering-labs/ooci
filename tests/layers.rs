@@ -5,8 +5,8 @@ mod common;
 
 use common::empty;
 use ooci::{
-    Compression, Descriptor, Digest, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE, Layer,
-    LayerOptions, Layout, Owners, media_type, write_layer,
+    Compression, Descriptor, Digest, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE,
+    LAYER_ZSTD_MEDIA_TYPE, Layer, LayerOptions, Layout, Owners, media_type, write_layer,
 };
 use std::io::{Read, Write};
 
@@ -537,12 +537,49 @@ fn a_layer_is_added_to_a_layout_with_its_digest_and_its_diff_id() {
         .unwrap();
     assert_eq!(again, zipped);
 
+    // with zstd, the diff_id is the same, the blob is a zstd frame of the
+    // tar, and the same entries in another order are the same blob
+    let mut zstd_options = LayerOptions::default();
+    zstd_options.compression = Compression::Zstd;
+    let zstd_layer = made
+        .layout
+        .add_layer(things.iter().map(entry).collect(), &zstd_options)
+        .unwrap();
+    assert_eq!(zstd_layer.diff_id, layer.diff_id);
+    assert_eq!(zstd_layer.descriptor.media_type, LAYER_ZSTD_MEDIA_TYPE);
+    let zstd_blob = std::fs::read(made.layout.blob_path(&zstd_layer.descriptor.digest)).unwrap();
+    assert_eq!(zstd_layer.descriptor.digest, Digest::of(&zstd_blob));
+    assert_eq!(zstd_layer.descriptor.size, zstd_blob.len() as u64);
+    assert!(zstd_blob.len() < tar.len());
+    // zstd frame magic number
+    assert_eq!(&zstd_blob[..4], [0x28, 0xb5, 0x2f, 0xfd]);
+    let mut unzstd = Vec::new();
+    zstd::stream::read::Decoder::new(&zstd_blob[..])
+        .unwrap()
+        .read_to_end(&mut unzstd)
+        .unwrap();
+    assert_eq!(unzstd, tar);
+    let again_zstd = made
+        .layout
+        .add_layer(things.iter().rev().map(entry).collect(), &zstd_options)
+        .unwrap();
+    assert_eq!(again_zstd, zstd_layer);
+
     // a layer the layout has is one whose diff_id is worked out by reading
-    for has in [&layer, &zipped] {
+    for has in [&layer, &zipped, &zstd_layer] {
         assert_eq!(made.layout.layer(&has.descriptor).unwrap(), *has);
     }
+    let nondist_zstd = Descriptor::new(
+        "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd",
+        zstd_layer.descriptor.digest.clone(),
+        zstd_layer.descriptor.size,
+    );
+    assert_eq!(
+        made.layout.layer(&nondist_zstd).unwrap().diff_id,
+        layer.diff_id
+    );
     let other = Descriptor::new(
-        "application/vnd.oci.image.layer.v1.tar+zstd",
+        "application/vnd.oci.image.layer.v1.tar+lz4",
         zipped.descriptor.digest.clone(),
         1,
     );
@@ -842,9 +879,9 @@ fn a_file_is_read_out_of_the_layers_of_an_image() {
         read(&[not_tar], "etc/passwd").unwrap_err().code(),
         "invalid-layer"
     );
-    let zstd = Descriptor::new("application/vnd.oci.image.layer.v1.tar+zstd", digest, 2048);
+    let other = Descriptor::new("application/vnd.oci.image.layer.v1.tar+lz4", digest, 2048);
     assert_eq!(
-        read(&[zstd], "etc/passwd").unwrap_err().code(),
+        read(&[other], "etc/passwd").unwrap_err().code(),
         "unsupported-layer"
     );
     // and of an index no file is read
@@ -857,12 +894,48 @@ fn a_file_is_read_out_of_the_layers_of_an_image() {
         "invalid-manifest"
     );
 
-    // a layer that was made here is read as any other
+    // a layer that was made here is read as any other, with gzip or zstd
     let entries = vec![Entry::file("etc/passwd", 0o644, 4, &b"ours"[..])];
     let Layer { descriptor, .. } = layout.add_layer(entries, &LayerOptions::default()).unwrap();
     assert_eq!(
-        text(read(&[bottom, descriptor], "etc/passwd")).as_deref(),
+        text(read(&[bottom.clone(), descriptor], "etc/passwd")).as_deref(),
         Some("ours")
+    );
+
+    let mut zstd_options = LayerOptions::default();
+    zstd_options.compression = Compression::Zstd;
+    let zstd_entries = vec![Entry::file("etc/passwd", 0o644, 8, &b"zstdours"[..])];
+    let Layer {
+        descriptor: zstd_layer,
+        ..
+    } = layout.add_layer(zstd_entries, &zstd_options).unwrap();
+    assert_eq!(
+        text(read(&[bottom.clone(), zstd_layer], "etc/passwd")).as_deref(),
+        Some("zstdours")
+    );
+
+    // a zstd layer of several concatenated frames (as zstd:chunked produces)
+    // is read as one stream
+    let chunked_tar = tar_of(
+        vec![Entry::file("etc/passwd", 0o644, 7, &b"chunked"[..])],
+        0,
+    )
+    .unwrap();
+    let split = chunked_tar.len() / 2;
+    let mut chunked_blob = zstd::stream::encode_all(&chunked_tar[..split], 3).unwrap();
+    chunked_blob.extend_from_slice(&zstd::stream::encode_all(&chunked_tar[split..], 3).unwrap());
+    let chunked_digest = Digest::of(&chunked_blob);
+    layout
+        .add_blob(&chunked_digest, &mut &chunked_blob[..])
+        .unwrap();
+    let chunked = Descriptor::new(
+        LAYER_ZSTD_MEDIA_TYPE,
+        chunked_digest,
+        chunked_blob.len() as u64,
+    );
+    assert_eq!(
+        text(read(&[bottom, chunked], "etc/passwd")).as_deref(),
+        Some("chunked")
     );
 }
 
