@@ -20,7 +20,9 @@ Given 2026-12-31.
   a snapshot of its publisher's trust, against its roots alone, or against what it has in
   DNS, using `opki` `v0.7.0`.
 - **Built:** building. A layer from entries, uncompressed or compressed with gzip or zstd,
-  which is the same bytes for the same entries;
+  with whiteouts and opaque directories (`Entry::whiteout`, `Entry::opaque`), which is the
+  same bytes for the same entries; base-image symlink resolution (`Paths::of_image`,
+  `resolve_parent`, `resolve`);
   owners that are names, from the image's own `/etc/passwd` and `/etc/group`; an image from
   layers and a configuration, on a base image or on none; an index of several platforms; a
   platform added to a tag in a store, on a condition; a layout as a tar; and blobs copied in
@@ -28,17 +30,8 @@ Given 2026-12-31.
 - **Not built:**
   - a timestamp of a timestamping authority, and signatures in COSE.
 - **Open, for the design of Orbital's side:** what a caller that has a list of package files,
-  with their owners and their modes, still lacks for an image that runs on a base image.
-  Found 2026-12-31, when building was built.
-  - **Directories of a base that are symbolic links.** Where a base has `lib` as a link to
-    `usr/lib`, and a package lists `lib/libfoo.so`, the new layer has a directory `lib`. A
-    directory takes the place of a link when an image is unpacked, so the base's `lib` is
-    gone, and with it everything that was found through it. ooci refuses what is in a link
-    only inside one layer: across layers it does not look. Whoever hands ooci entries must
-    first see where each path leads in the base, and hand over the path it leads to.
-  - **Whiteouts.** A layer that is made here cannot take away what a layer below has: a name
-    that begins `.wh.` is refused. So a package that is upgraded on a base cannot have the
-    files of its old version taken away, and nothing of a base can be left out.
+  with their owners and their modes, still needs to decide for an image that runs on a base
+  image.
   - **Extended attributes and devices.** A layer has neither. File capabilities are an
     extended attribute, so a program that needs one, as one that binds a low port without
     being root, cannot be given it. Nor can a device, a pipe or a socket be made.

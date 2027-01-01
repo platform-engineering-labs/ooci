@@ -502,11 +502,13 @@ in: no umask, no locale, no name of a user, and no time but the ones that are gi
 ### Entries
 
 - **An entry is** a directory; a regular file, with its size and its contents; a symbolic link,
-  with its target; or a hard link, to another path of the same layer. Devices, sockets and
-  pipes are not made.
+  with its target; a hard link, to another path of the same layer; a whiteout, which hides a
+  path from layers below; or an opaque directory, which hides everything layers below have in
+  that directory. Devices, sockets and pipes are not made.
 - **Each has a mode:** the nine permission bits, with setuid, setgid and sticky. More than
   those twelve bits is `invalid-entry`. A symbolic link's is `0777`. A hard link has none of
-  its own: it is the file it links to, and is written with that file's mode, owner and time.
+  its own: it is the file it links to, and is written with that file's mode, owner and time. A
+  whiteout or opaque marker is written as an empty regular file with mode `0000` and owner `0:0`.
 - **Each has an owner,** a user and a group as numbers, which are 0 and 0 where none is said.
   No name of a user or a group is written.
 - **Each has a time,** in whole seconds after the Unix epoch: its own, or the layer's where it
@@ -514,8 +516,9 @@ in: no umask, no locale, no name of a user, and no time but the ones that are gi
 - **A path** is from the root of the image, as UTF-8, with `/` between its parts and none
   before the first or after the last: `usr/bin/app`. One that is empty, begins or ends with
   `/`, has a NUL, or has a part that is empty, `.` or `..` is `invalid-entry`. So is one with
-  a part that begins `.wh.`: that is a whiteout, which takes away what a layer below has, and
-  is not made here.
+  a part that begins `.wh.`: whiteouts are made only through `Entry::whiteout` (written as
+  `.wh.<name>`) and `Entry::opaque` (written as `<dir>/.wh..wh..opq`, or `.wh..wh..opq` at
+  the root, where `dir` may be empty).
 - **A path is given once.** Twice is `duplicate-entry`.
 - **What is in something is in a directory.** An entry whose parent is given, and is a file or
   a link, is `not-a-directory`.
@@ -581,9 +584,9 @@ another implementation must have for the same entries.
 - **The vectors** are in `testdata/vectors/layers.json`: each case is the `entries` of a
   layer in the order they are given in, the layer's `mtime`, and the `diff_id` and the size
   of the tar, or the code of the error. An entry has a `path`, a `kind` of `directory`,
-  `file`, `symlink` or `hard-link`, and where it has them a `mode`, a `uid`, a `gid`, an
-  `mtime`, a `target`, and the contents of a file as `contents_b64`, with the `size` it is
-  said to be where that is another.
+  `file`, `symlink`, `hard-link`, `whiteout` or `opaque`, and where it has them a `mode`, a
+  `uid`, a `gid`, an `mtime`, a `target`, and the contents of a file as `contents_b64`, with
+  the `size` it is said to be where that is another.
 
 ### Compression
 
@@ -636,7 +639,22 @@ which number a name is from a base image's `/etc/passwd`.
   with gzip or zstd, of OCI's media types or Docker's. Another is `unsupported-layer`, and
   what is not a tar is `invalid-layer`. It is read as ustar, pax, or with GNU's long names.
 - **No more than 64 GiB of a layer is read,** once it is not compressed, and no more of the
-  file than the caller says: `too-large`. A few bytes of gzip can be very many.
+  file than the caller says: `too-large`. A few bytes of gzip or zstd can be very many.
+
+### Resolving paths in an image
+
+A base image may have directories that are symbolic links (`bin -> usr/bin`, `lib -> usr/lib`).
+A layer written on top of it that creates `lib/libfoo.so` would replace the link `lib` with a
+directory when unpacked. `Paths::of_image` reads the symbolic links of an image's layers once
+(bottom to top, applying whiteouts, opaque directories and replacements) so a caller can
+resolve paths before building entries:
+
+- **`resolve_parent`** follows symbolic links along every parent directory of a path and leaves
+  the final name untouched (for regular files and symlinks).
+- **`resolve`** follows symbolic links along every component including the final name (for
+  directories; returns `""` if the path resolves to the root of the image).
+- `..` at the root stays at the root, as POSIX does.
+- Following more than 40 symbolic links (`SYMLINK_MAX`) fails with `symlink-loop`.
 
 ## Owners that are names
 
@@ -967,6 +985,7 @@ and may.
 | `invalid-layer` | a layer that somebody else made is not a tar that can be read |
 | `unsupported-layer` | a layer is of a media type that is not read: neither a tar nor one compressed with gzip or zstd |
 | `not-a-file` | what is at a path of an image is a directory or a link, where a regular file was asked for |
+| `symlink-loop` | resolving a path followed more than 40 symbolic links |
 | `no-passwd` | a user was asked for by name, and the image has no `/etc/passwd` |
 | `no-group` | a group was asked for by name, and the image has no `/etc/group` |
 | `unknown-user` | a user is not in the image's `/etc/passwd` |

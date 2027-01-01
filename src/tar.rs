@@ -162,6 +162,8 @@ pub(crate) struct Found {
     pub kind: u8,
     /// The bytes of data that follow.
     pub size: u64,
+    /// What a symbolic or hard link points to, as bytes.
+    pub link: Vec<u8>,
 }
 
 impl Found {
@@ -309,7 +311,8 @@ impl<R: Read> Reader<R> {
     /// The next entry, or nothing at the end of the archive.
     pub(crate) fn next(&mut self) -> Result<Option<Found>> {
         self.skip()?;
-        let (mut path, mut size): (Option<Vec<u8>>, Option<u64>) = (None, None);
+        let (mut path, mut link, mut size): (Option<Vec<u8>>, Option<Vec<u8>>, Option<u64>) =
+            (None, None, None);
         loop {
             let mut block = [0u8; BLOCK];
             if !self.fill(&mut block)? || block.iter().all(|byte| *byte == 0) {
@@ -338,6 +341,7 @@ impl<R: Read> Reader<R> {
                     for (key, value) in records(&self.what, &bytes)? {
                         match key.as_slice() {
                             b"path" => path = Some(value),
+                            b"linkpath" => link = Some(value),
                             b"size" => {
                                 let digits = std::str::from_utf8(&value).ok();
                                 let read = digits.and_then(|digits| digits.parse().ok());
@@ -354,7 +358,11 @@ impl<R: Read> Reader<R> {
                     let name = self.extended(length)?;
                     path = Some(text(&name).to_vec());
                 }
-                PAX_GLOBAL | GNU_LONG_LINK => {
+                GNU_LONG_LINK => {
+                    let target = self.extended(length)?;
+                    link = Some(text(&target).to_vec());
+                }
+                PAX_GLOBAL => {
                     self.extended(length)?;
                 }
                 _ => {
@@ -366,12 +374,14 @@ impl<R: Read> Reader<R> {
                             false => name.to_vec(),
                         }
                     });
+                    let link = link.unwrap_or_else(|| text(&block[157..257]).to_vec());
                     // a link, a device and a directory have no data after
                     // their headers, whatever their headers say
                     let found = Found {
                         path,
                         kind,
                         size: 0,
+                        link,
                     };
                     let size = match (b'1'..=b'6').contains(&kind) {
                         true => 0,

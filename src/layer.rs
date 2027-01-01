@@ -40,6 +40,8 @@ enum What<'a> {
     File { size: u64, from: Box<dyn Read + 'a> },
     Symlink(String),
     HardLink(String),
+    Whiteout,
+    Opaque,
 }
 
 /// One thing in a layer: a path inside the image, and what is there.
@@ -64,6 +66,8 @@ impl std::fmt::Debug for Entry<'_> {
             What::File { size, .. } => format!("a file of {size} bytes"),
             What::Symlink(target) => format!("a link to {target:?}"),
             What::HardLink(target) => format!("a hard link to {target:?}"),
+            What::Whiteout => "a whiteout".to_string(),
+            What::Opaque => "an opaque directory".to_string(),
         };
         write!(f, "Entry({:?}, {kind}, {:o})", self.path, self.mode)
     }
@@ -105,6 +109,21 @@ impl<'a> Entry<'a> {
     /// the same file, so it has the file's mode, owner and time.
     pub fn hard_link(path: impl Into<String>, target: impl Into<String>) -> Entry<'a> {
         Entry::new(path, What::HardLink(target.into()), 0)
+    }
+
+    /// A whiteout that hides `path` from layers below. In the tar it is
+    /// written as an empty regular file named `.wh.<name>` beside `path`,
+    /// with mode `0` and owner `0:0`.
+    pub fn whiteout(path: impl Into<String>) -> Entry<'a> {
+        Entry::new(path, What::Whiteout, 0)
+    }
+
+    /// An opaque whiteout that hides everything layers below have inside
+    /// `dir`. `dir` may be `""` for the root of the image. In the tar it is
+    /// written as an empty regular file named `.wh..wh..opq` inside `dir`,
+    /// with mode `0` and owner `0:0`.
+    pub fn opaque(dir: impl Into<String>) -> Entry<'a> {
+        Entry::new(dir, What::Opaque, 0)
     }
 
     /// The same, owned by the user `uid` and the group `gid`.
@@ -218,7 +237,7 @@ impl Read for Lazy {
 
 /// That `path` is a path inside an image: parts with `/` between them, none
 /// of them empty, `.` or `..`, with no `/` at either end and no NUL.
-fn check(path: &str) -> Result<()> {
+pub(crate) fn check_path(path: &str) -> Result<()> {
     let bad = |why: &str| Err(Error::InvalidEntry(path.to_string(), why.to_string()));
     if path.is_empty() {
         return bad("the path is empty");
@@ -238,6 +257,19 @@ fn check(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse any path component that starts with `.wh.`, so whiteouts are only
+/// written through [`Entry::whiteout`] and [`Entry::opaque`].
+fn check_no_whiteout(path: &str) -> Result<()> {
+    if path.split('/').any(|part| part.starts_with(".wh.")) {
+        return Err(Error::InvalidEntry(
+            path.to_string(),
+            "a name that begins with .wh. is a whiteout: use Entry::whiteout or Entry::opaque"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Write `entries` as a layer to `to`: a tar, not compressed, whose SHA-256
 /// is the layer's `diff_id`. An entry with no time of its own has `mtime`,
 /// in seconds after the Unix epoch.
@@ -252,8 +284,8 @@ fn check(path: &str) -> Result<()> {
 ///
 /// - [`Error::InvalidEntry`] for a path that is empty, begins or ends with
 ///   `/`, or has a part that is empty, `.` or `..`; for a name that begins
-///   with `.wh.`, which is a whiteout; for a mode with more than its twelve
-///   bits; and for a link to nothing.
+///   with `.wh.` (use [`Entry::whiteout`] or [`Entry::opaque`] instead);
+///   for a mode with more than its twelve bits; and for a link to nothing.
 /// - [`Error::DuplicateEntry`] for a path that is given twice.
 /// - [`Error::NotADirectory`] for what is in something that is not a
 ///   directory.
@@ -261,17 +293,39 @@ fn check(path: &str) -> Result<()> {
 ///   file of the layer, or to one that is not before it in the order.
 /// - [`Error::SizeMismatch`] for a file whose contents are more or fewer
 ///   bytes than it was said to be.
-pub fn write_layer(mut entries: Vec<Entry<'_>>, mtime: u64, to: &mut dyn Write) -> Result<()> {
-    for entry in &entries {
-        check(&entry.path)?;
+pub fn write_layer(entries: Vec<Entry<'_>>, mtime: u64, to: &mut dyn Write) -> Result<()> {
+    struct Item<'a> {
+        tar_path: String,
+        entry: Entry<'a>,
+    }
+
+    let mut items: Vec<Item<'_>> = Vec::with_capacity(entries.len());
+    for entry in entries {
         let bad = |why: &str| Error::InvalidEntry(entry.path.clone(), why.to_string());
-        // a name that begins with .wh. takes away what a layer below has:
-        // that is not something a layer that is made here does
-        if entry.path.split('/').any(|part| part.starts_with(".wh.")) {
-            return Err(bad(
-                "a name that begins with .wh. is a whiteout, which is not made here",
-            ));
-        }
+        let tar_path = match &entry.what {
+            What::Whiteout => {
+                check_path(&entry.path)?;
+                check_no_whiteout(&entry.path)?;
+                match entry.path.rsplit_once('/') {
+                    Some((dir, name)) => format!("{dir}/.wh.{name}"),
+                    None => format!(".wh.{}", entry.path),
+                }
+            }
+            What::Opaque => {
+                if !entry.path.is_empty() {
+                    check_path(&entry.path)?;
+                    check_no_whiteout(&entry.path)?;
+                    format!("{}/.wh..wh..opq", entry.path)
+                } else {
+                    ".wh..wh..opq".to_string()
+                }
+            }
+            _ => {
+                check_path(&entry.path)?;
+                check_no_whiteout(&entry.path)?;
+                entry.path.clone()
+            }
+        };
         if entry.mode > 0o7777 {
             return Err(bad(
                 "its mode has more than permission bits, setuid, setgid and sticky",
@@ -281,32 +335,39 @@ pub fn write_layer(mut entries: Vec<Entry<'_>>, mtime: u64, to: &mut dyn Write) 
             What::Symlink(target) if target.is_empty() || target.contains('\0') => {
                 return Err(bad("the target of the link is empty, or has a NUL in it"));
             }
-            What::HardLink(target) => check(target).map_err(|_| {
+            What::HardLink(target) => check_path(target).map_err(|_| {
                 let why = "it is not a path of the layer";
                 Error::InvalidHardLink(entry.path.clone(), format!("{target:?}: {why}"))
             })?,
             _ => {}
         }
+        items.push(Item { tar_path, entry });
     }
-    entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    if let Some(twice) = entries.windows(2).find(|pair| pair[0].path == pair[1].path) {
-        return Err(Error::DuplicateEntry(twice[0].path.clone()));
+    items.sort_by(|a, b| a.tar_path.as_bytes().cmp(b.tar_path.as_bytes()));
+    if let Some(twice) = items
+        .windows(2)
+        .find(|pair| pair[0].tar_path == pair[1].tar_path)
+    {
+        return Err(Error::DuplicateEntry(twice[0].tar_path.clone()));
     }
 
-    // what is given, by its path, and the directories that are not given
+    // what is given, by its tar path, and the directories that are not given
     // and have something in them
-    let given: BTreeMap<&str, &Entry<'_>> = entries
+    let given: BTreeMap<&str, &Entry<'_>> = items
         .iter()
-        .map(|entry| (entry.path.as_str(), entry))
+        .map(|item| (item.tar_path.as_str(), &item.entry))
         .collect();
     let mut implied: BTreeSet<String> = BTreeSet::new();
-    for entry in &entries {
-        let mut path = entry.path.as_str();
+    for item in &items {
+        let mut path = item.tar_path.as_str();
         while let Some((parent, _)) = path.rsplit_once('/') {
             match given.get(parent) {
                 Some(above) if matches!(above.what, What::Directory) => {}
                 Some(_) => {
-                    return Err(Error::NotADirectory(entry.path.clone(), parent.to_string()));
+                    return Err(Error::NotADirectory(
+                        item.tar_path.clone(),
+                        parent.to_string(),
+                    ));
                 }
                 None => {
                     implied.insert(parent.to_string());
@@ -318,22 +379,22 @@ pub fn write_layer(mut entries: Vec<Entry<'_>>, mtime: u64, to: &mut dyn Write) 
     // a hard link is to a regular file that is written before it, and has
     // what that file has
     let mut links: BTreeMap<String, (u32, u32, u32, u64)> = BTreeMap::new();
-    for entry in &entries {
-        let What::HardLink(target) = &entry.what else {
+    for item in &items {
+        let What::HardLink(target) = &item.entry.what else {
             continue;
         };
         let bad =
-            |why: &str| Error::InvalidHardLink(entry.path.clone(), format!("{target:?}: {why}"));
+            |why: &str| Error::InvalidHardLink(item.tar_path.clone(), format!("{target:?}: {why}"));
         let file = match given.get(target.as_str()) {
             Some(file) if matches!(file.what, What::File { .. }) => file,
             Some(_) => return Err(bad("it is not a regular file")),
             None => return Err(bad("it is not in the layer")),
         };
-        if target.as_bytes() >= entry.path.as_bytes() {
+        if target.as_bytes() >= item.tar_path.as_bytes() {
             return Err(bad("it is not before the link in the order of the layer"));
         }
         let said = (file.mode, file.uid, file.gid, file.mtime.unwrap_or(mtime));
-        links.insert(entry.path.clone(), said);
+        links.insert(item.tar_path.clone(), said);
     }
     drop(given);
 
@@ -353,27 +414,32 @@ pub fn write_layer(mut entries: Vec<Entry<'_>>, mtime: u64, to: &mut dyn Write) 
         };
         tar::header(to, &header).map_err(written)
     };
-    for entry in entries {
+    for item in items {
+        let entry = item.entry;
         // the directories that are not given and are before it
-        while let Some(path) = implied.next_if(|path| path.as_bytes() < entry.path.as_bytes()) {
+        while let Some(path) = implied.next_if(|path| path.as_bytes() < item.tar_path.as_bytes()) {
             directory(&path, to)?;
         }
-        let linked = links.get(&entry.path);
+        let linked = links.get(&item.tar_path);
         let (mode, uid, gid, time) = match linked {
             Some(said) => *said,
-            None => (
-                entry.mode,
-                entry.uid,
-                entry.gid,
-                entry.mtime.unwrap_or(mtime),
-            ),
+            None => match entry.what {
+                What::Whiteout | What::Opaque => (0, 0, 0, entry.mtime.unwrap_or(mtime)),
+                _ => (
+                    entry.mode,
+                    entry.uid,
+                    entry.gid,
+                    entry.mtime.unwrap_or(mtime),
+                ),
+            },
         };
-        let with_slash = format!("{}/", entry.path);
+        let with_slash = format!("{}/", item.tar_path);
         let (kind, path, size, link) = match &entry.what {
             What::Directory => (tar::DIRECTORY, with_slash.as_str(), 0, ""),
-            What::File { size, .. } => (tar::FILE, entry.path.as_str(), *size, ""),
-            What::Symlink(target) => (tar::SYMLINK, entry.path.as_str(), 0, target.as_str()),
-            What::HardLink(target) => (tar::HARD_LINK, entry.path.as_str(), 0, target.as_str()),
+            What::File { size, .. } => (tar::FILE, item.tar_path.as_str(), *size, ""),
+            What::Symlink(target) => (tar::SYMLINK, item.tar_path.as_str(), 0, target.as_str()),
+            What::HardLink(target) => (tar::HARD_LINK, item.tar_path.as_str(), 0, target.as_str()),
+            What::Whiteout | What::Opaque => (tar::FILE, item.tar_path.as_str(), 0, ""),
         };
         let header = tar::Header {
             path,
@@ -639,7 +705,7 @@ impl Layout {
 
     /// The layer that `descriptor` names, as the tar it is: checked against
     /// its digest first, and then read as what it is under its compression.
-    fn open_layer(&self, descriptor: &Descriptor) -> Result<Box<dyn Read>> {
+    pub(crate) fn open_layer(&self, descriptor: &Descriptor) -> Result<Box<dyn Read>> {
         let kind = compression(&descriptor.media_type)?;
         self.verify(&descriptor.digest)?;
         let path = self.blob_path(&descriptor.digest);
@@ -687,7 +753,7 @@ impl Layout {
             Error::InvalidManifest(manifest.to_string(), why.to_string())
         })?;
         let path = path.trim_start_matches('/');
-        check(path)?;
+        check_path(path)?;
         let target = path.as_bytes();
         // whether `inner` is `outer`, or is in it
         let within = |inner: &[u8], outer: &[u8]| {

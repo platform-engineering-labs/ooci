@@ -182,6 +182,10 @@ pub enum Error {
     /// regular file was asked for. Holds the path, and the image.
     #[error("{0} is not a regular file")]
     NotAFile(String),
+    /// Resolving a path followed more than [`crate::SYMLINK_MAX`] symbolic
+    /// links. Holds the path.
+    #[error("{0:?} leads through too many symbolic links")]
+    SymlinkLoop(String),
     /// A user was asked for by name, and the image has no `/etc/passwd` to
     /// say which number the name is. Holds the name.
     #[error("the image has no /etc/passwd, so the user {0:?} is no number")]
@@ -287,6 +291,7 @@ impl Error {
             Error::InvalidLayer(..) => "invalid-layer",
             Error::UnsupportedLayer(_) => "unsupported-layer",
             Error::NotAFile(_) => "not-a-file",
+            Error::SymlinkLoop(_) => "symlink-loop",
             Error::NoPasswd(_) => "no-passwd",
             Error::NoGroup(_) => "no-group",
             Error::UnknownUser(_) => "unknown-user",

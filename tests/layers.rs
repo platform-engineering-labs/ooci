@@ -6,9 +6,12 @@ mod common;
 use common::empty;
 use ooci::{
     Compression, Descriptor, Digest, Entry, LAYER_GZIP_MEDIA_TYPE, LAYER_MEDIA_TYPE,
-    LAYER_ZSTD_MEDIA_TYPE, Layer, LayerOptions, Layout, Owners, media_type, write_layer,
+    LAYER_ZSTD_MEDIA_TYPE, Layer, LayerOptions, Layout, Owners, Paths, media_type, write_layer,
 };
-use std::io::{Read, Write};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+};
 
 /// What is in a layer, to make its entries from more than once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1016,4 +1019,299 @@ fn an_owner_that_is_a_name_is_the_number_the_image_says() {
     assert_eq!(Owners::of_image(&made.layout, &image).unwrap(), users_only);
     let bare = image_of(&made.layout, &[]);
     assert_eq!(Owners::of_image(&made.layout, &bare).unwrap(), nothing);
+}
+
+#[test]
+fn whiteouts_hide_entries_from_layers_below() {
+    let made = empty();
+    let layout = &made.layout;
+
+    // tar representation: mode 0, owner 0:0, empty regular file
+    let bytes = tar_of(
+        vec![
+            Entry::whiteout("etc/group"),
+            Entry::whiteout("top"),
+            Entry::opaque("opt/tool"),
+            Entry::file("opt/tool/new", 0o644, 3, &b"new"[..]),
+            Entry::whiteout("etc/replaced"),
+            Entry::file("etc/replaced", 0o644, 4, &b"here"[..]),
+        ],
+        1_700_000_000,
+    )
+    .unwrap();
+    let found = read_back(&bytes);
+    let paths: Vec<&str> = found.iter().map(|entry| entry.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            ".wh.top",
+            "etc/",
+            "etc/.wh.group",
+            "etc/.wh.replaced",
+            "etc/replaced",
+            "opt/",
+            "opt/tool/",
+            "opt/tool/.wh..wh..opq",
+            "opt/tool/new",
+        ]
+    );
+    for wh in [
+        ".wh.top",
+        "etc/.wh.group",
+        "etc/.wh.replaced",
+        "opt/tool/.wh..wh..opq",
+    ] {
+        let entry = found.iter().find(|e| e.0 == wh).unwrap();
+        assert_eq!(entry.1, 'f', "{wh}");
+        assert_eq!(entry.2, 0, "{wh} mode");
+        assert_eq!(entry.3, (0, 0), "{wh} owner");
+        assert_eq!(entry.4, 1_700_000_000, "{wh} mtime");
+        assert!(entry.6.is_empty(), "{wh} empty");
+    }
+
+    // root opaque whiteout
+    let root_opq = tar_of(
+        vec![
+            Entry::opaque(""),
+            Entry::file("keep", 0o644, 4, &b"keep"[..]),
+        ],
+        0,
+    )
+    .unwrap();
+    let root_found = read_back(&root_opq);
+    assert_eq!(
+        root_found
+            .iter()
+            .map(|e| e.0.as_str())
+            .collect::<Vec<&str>>(),
+        vec![".wh..wh..opq", "keep"]
+    );
+
+    // round-trip through read_file across layers
+    let lower = layout
+        .add_layer(
+            vec![
+                Entry::file("top", 0o644, 3, &b"old"[..]),
+                Entry::file("etc/group", 0o644, 5, &b"group"[..]),
+                Entry::file("etc/replaced", 0o644, 3, &b"old"[..]),
+                Entry::file("etc/kept", 0o644, 4, &b"kept"[..]),
+                Entry::file("opt/tool/old", 0o644, 3, &b"old"[..]),
+            ],
+            &LayerOptions::default(),
+        )
+        .unwrap();
+    let upper = layout
+        .add_layer(
+            vec![
+                Entry::whiteout("top"),
+                Entry::whiteout("etc/group"),
+                Entry::whiteout("etc/replaced"),
+                Entry::file("etc/replaced", 0o644, 4, &b"here"[..]),
+                Entry::opaque("opt/tool"),
+                Entry::file("opt/tool/new", 0o644, 3, &b"new"[..]),
+            ],
+            &LayerOptions::default(),
+        )
+        .unwrap();
+    let image = image_of(layout, &[lower.descriptor.clone(), upper.descriptor]);
+    let read = |path: &str| {
+        layout
+            .read_file(&image, path, 1024)
+            .unwrap()
+            .map(|b| String::from_utf8(b).unwrap())
+    };
+    assert_eq!(read("top"), None);
+    assert_eq!(read("etc/group"), None);
+    assert_eq!(read("etc/replaced").as_deref(), Some("here"));
+    assert_eq!(read("etc/kept").as_deref(), Some("kept"));
+    assert_eq!(read("opt/tool/old"), None);
+    assert_eq!(read("opt/tool/new").as_deref(), Some("new"));
+
+    // root opaque hides everything below, keeps same-layer entries
+    let cleared = layout
+        .add_layer(
+            vec![
+                Entry::opaque(""),
+                Entry::file("fresh", 0o644, 5, &b"fresh"[..]),
+            ],
+            &LayerOptions::default(),
+        )
+        .unwrap();
+    let cleared_image = image_of(layout, &[lower.descriptor, cleared.descriptor]);
+    assert_eq!(
+        layout.read_file(&cleared_image, "etc/kept", 1024).unwrap(),
+        None
+    );
+    assert_eq!(
+        layout
+            .read_file(&cleared_image, "fresh", 1024)
+            .unwrap()
+            .as_deref(),
+        Some(&b"fresh"[..])
+    );
+
+    // raw .wh. entries are still refused, and invalid whiteout paths are refused
+    assert_eq!(
+        code(vec![Entry::file("etc/.wh.group", 0o644, 0, &b""[..])]),
+        "invalid-entry"
+    );
+    assert_eq!(code(vec![Entry::whiteout("")]), "invalid-entry");
+    assert_eq!(code(vec![Entry::whiteout("/etc/a")]), "invalid-entry");
+    assert_eq!(code(vec![Entry::whiteout("etc/.wh.a")]), "invalid-entry");
+    assert_eq!(code(vec![Entry::opaque("etc/")]), "invalid-entry");
+    assert_eq!(code(vec![Entry::opaque("etc/.wh.a")]), "invalid-entry");
+    assert_eq!(
+        code(vec![Entry::whiteout("etc/a"), Entry::whiteout("etc/a")]),
+        "duplicate-entry"
+    );
+    assert_eq!(
+        code(vec![Entry::opaque("etc"), Entry::opaque("etc")]),
+        "duplicate-entry"
+    );
+    assert_eq!(
+        code(vec![
+            Entry::file("etc", 0o644, 0, &b""[..]),
+            Entry::opaque("etc"),
+        ]),
+        "not-a-directory"
+    );
+    assert_eq!(
+        code(vec![
+            Entry::file("etc", 0o644, 0, &b""[..]),
+            Entry::whiteout("etc/a"),
+        ]),
+        "not-a-directory"
+    );
+}
+
+#[test]
+fn paths_resolve_symbolic_links_across_layers() {
+    let made = empty();
+    let layout = &made.layout;
+    let long_target = format!("usr/share/{}", "long-segment/".repeat(9));
+    let long_target = long_target.trim_end_matches('/');
+    assert!(long_target.len() > 100);
+
+    let base_layer = layout
+        .add_layer(
+            vec![
+                Entry::directory("usr/bin", 0o755),
+                Entry::directory("usr/lib", 0o755),
+                Entry::symlink("bin", "usr/bin"),
+                Entry::symlink("lib", "/usr/lib"),
+                Entry::symlink("var/run", "/run"),
+                Entry::symlink("usr/local/lib", "../../lib"),
+                Entry::symlink("a", "b"),
+                Entry::symlink("b", "c/d"),
+                Entry::symlink("escape", "../../../etc"),
+                Entry::symlink("rootlink", "/"),
+                Entry::symlink("etc/os-release", "../usr/lib/os-release"),
+                Entry::symlink("long", long_target),
+                Entry::symlink("dir/sub/link", "target"),
+            ],
+            &LayerOptions::default(),
+        )
+        .unwrap();
+    let base = image_of(layout, std::slice::from_ref(&base_layer.descriptor));
+    let paths = Paths::of_image(layout, &base).unwrap();
+
+    // parent resolution: follows parent symlinks, leaves leaf untouched
+    assert_eq!(
+        paths.resolve_parent("lib/libfoo.so").unwrap(),
+        "usr/lib/libfoo.so"
+    );
+    assert_eq!(
+        paths.resolve_parent("/lib/sub/a.so").unwrap(),
+        "usr/lib/sub/a.so"
+    );
+    assert_eq!(paths.resolve_parent("bin/app").unwrap(), "usr/bin/app");
+    assert_eq!(
+        paths.resolve_parent("var/run/app.sock").unwrap(),
+        "run/app.sock"
+    );
+    assert_eq!(
+        paths.resolve_parent("usr/local/lib/x.so").unwrap(),
+        "usr/lib/x.so"
+    );
+    assert_eq!(paths.resolve_parent("a/file").unwrap(), "c/d/file");
+    assert_eq!(paths.resolve_parent("escape/hosts").unwrap(), "etc/hosts");
+    assert_eq!(paths.resolve_parent("rootlink/app").unwrap(), "app");
+    assert_eq!(
+        paths.resolve_parent("long/file").unwrap(),
+        format!("{long_target}/file")
+    );
+    assert_eq!(
+        paths.resolve_parent("etc/os-release").unwrap(),
+        "etc/os-release"
+    );
+    assert_eq!(paths.resolve_parent("lib").unwrap(), "lib");
+
+    // full resolution: follows leaf symlinks too (used for directories)
+    assert_eq!(paths.resolve("lib").unwrap(), "usr/lib");
+    assert_eq!(paths.resolve("/bin").unwrap(), "usr/bin");
+    assert_eq!(
+        paths.resolve("etc/os-release").unwrap(),
+        "usr/lib/os-release"
+    );
+    assert_eq!(paths.resolve("rootlink").unwrap(), "");
+    assert_eq!(paths.resolve("long").unwrap(), long_target);
+
+    // upper layer mutations: whiteout, opaque, directory replacing symlink,
+    // file replacing directory containing symlink, and whiteout + re-add
+    let upper_layer = layout
+        .add_layer(
+            vec![
+                Entry::whiteout("bin"),
+                Entry::opaque("var"),
+                Entry::directory("lib", 0o755),
+                Entry::file("dir", 0o644, 4, &b"file"[..]),
+                Entry::whiteout("a"),
+                Entry::symlink("a", "replaced"),
+            ],
+            &LayerOptions::default(),
+        )
+        .unwrap();
+    let stacked = image_of(layout, &[base_layer.descriptor, upper_layer.descriptor]);
+    let stacked_paths = Paths::of_image(layout, &stacked).unwrap();
+    assert_eq!(stacked_paths.resolve_parent("bin/app").unwrap(), "bin/app");
+    assert_eq!(stacked_paths.resolve("lib").unwrap(), "lib");
+    assert_eq!(
+        stacked_paths.resolve_parent("var/run/app.sock").unwrap(),
+        "var/run/app.sock"
+    );
+    assert!(!stacked_paths.links().contains_key("dir/sub/link"));
+    assert_eq!(stacked_paths.resolve("a").unwrap(), "replaced");
+
+    // loops and errors
+    let loops = Paths::new(BTreeMap::from([
+        ("self".to_string(), "self".to_string()),
+        ("x".to_string(), "y".to_string()),
+        ("y".to_string(), "x".to_string()),
+    ]))
+    .unwrap();
+    assert_eq!(loops.resolve("self").unwrap_err().code(), "symlink-loop");
+    assert_eq!(
+        loops.resolve_parent("x/file").unwrap_err().code(),
+        "symlink-loop"
+    );
+    assert_eq!(paths.resolve("").unwrap_err().code(), "invalid-entry");
+    assert_eq!(paths.resolve("a/../b").unwrap_err().code(), "invalid-entry");
+    assert_eq!(paths.resolve("a/").unwrap_err().code(), "invalid-entry");
+    assert_eq!(
+        Paths::new(BTreeMap::from([("/bad".to_string(), "x".to_string())]))
+            .unwrap_err()
+            .code(),
+        "invalid-entry"
+    );
+    assert_eq!(
+        Paths::new(BTreeMap::from([("ok".to_string(), "".to_string())]))
+            .unwrap_err()
+            .code(),
+        "invalid-entry"
+    );
+    let index = layout.add_index(&[]).unwrap();
+    assert_eq!(
+        Paths::of_image(layout, &index.digest).unwrap_err().code(),
+        "invalid-manifest"
+    );
 }

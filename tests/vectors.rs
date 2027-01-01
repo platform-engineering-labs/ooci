@@ -812,6 +812,8 @@ mod layers {
                 }
                 "symlink" => Entry::symlink(&thing.path, target),
                 "hard-link" => Entry::hard_link(&thing.path, target),
+                "whiteout" => Entry::whiteout(&thing.path),
+                "opaque" => Entry::opaque(&thing.path),
                 other => panic!("{other:?} is no kind of entry"),
             };
             if thing.uid.is_some() || thing.gid.is_some() {
@@ -968,6 +970,27 @@ mod layers {
             "a-hard-link-to-a-long-path",
             0,
             vec![file(long, 0o644, b"x"), link("hard-link", "zz", long)],
+            ok,
+        );
+        case(
+            "whiteout-entries",
+            0,
+            vec![thing("whiteout", "etc/group"), thing("whiteout", "top")],
+            ok,
+        );
+        case(
+            "an-opaque-directory",
+            0,
+            vec![
+                thing("opaque", "opt/tool"),
+                file("opt/tool/new", 0o644, b"new"),
+            ],
+            ok,
+        );
+        case(
+            "an-opaque-root",
+            0,
+            vec![thing("opaque", ""), file("fresh", 0o644, b"fresh")],
             ok,
         );
         case(

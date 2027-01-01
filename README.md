@@ -43,8 +43,7 @@ in [testdata/vectors](testdata/vectors). What is decided and not built yet is in
 - **Stores:** a directory and memory always; S3, Google Cloud Storage and Azure Blob Storage
   to publish to and pull from, and HTTPS to pull from, each behind a feature.
 
-Not built yet: a timestamp of a timestamping authority for signatures, and whiteouts in layers
-that are made.
+Not built yet: a timestamp of a timestamping authority for signatures.
 
 ## Stores
 

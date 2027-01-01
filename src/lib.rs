@@ -75,6 +75,7 @@ mod layout;
 mod model;
 mod name;
 mod owners;
+mod paths;
 mod registry;
 mod sign;
 mod tar;
@@ -95,6 +96,7 @@ pub use name::{Name, Pointer, Reference, Tag};
 pub use opki;
 pub use ostore;
 pub use owners::{OWNERS_FILE_MAX, Owners};
+pub use paths::{Paths, SYMLINK_MAX};
 pub use registry::{
     BLOB_MEDIA_TYPE, CACHE_IMMUTABLE, CACHE_MUTABLE, DIGEST_METADATA, INDEX_DEPTH_MAX,
     JSON_MEDIA_TYPE, Limits, Local, PING_BODY, PING_KEY, PublishOptions, PullOptions, Registry,

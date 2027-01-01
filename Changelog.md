@@ -5,6 +5,12 @@ the version is 0.x, a minor release may change the API.
 
 ## Unreleased
 
+- **Whiteouts in layers:** `Entry::whiteout` hides a path from lower layers (`.wh.<name>`)
+  and `Entry::opaque` hides everything below a directory (`.wh..wh..opq`), while raw `.wh.*`
+  names in regular entries remain refused.
+- **Base-image symlink resolution:** `Paths::of_image` scans an image's layers once (respecting
+  whiteouts, opaque directories and replacements) and provides `Paths::resolve_parent` and
+  `Paths::resolve` (capped at `SYMLINK_MAX` = 40 with `Error::SymlinkLoop` / `symlink-loop`).
 - **Zstd-compressed layers:** `Compression::Zstd` and `LAYER_ZSTD_MEDIA_TYPE` write layers
   compressed with zstd (`application/vnd.oci.image.layer.v1.tar+zstd`), and `Layout::layer`
   and `Layout::read_file` read zstd layers (including concatenated frames).
