@@ -27,18 +27,16 @@ Given 2026-12-31.
   layers and a configuration, on a base image or on none; an index of several platforms; a
   platform added to a tag in a store, on a condition; a layout as a tar; and blobs copied in
   the store when an image is published.
-- **Not built:**
-  - a timestamp of a timestamping authority, and signatures in COSE.
-- **Open, for the design of Orbital's side:** what a caller that has a list of package files,
-  with their owners and their modes, still needs to decide for an image that runs on a base
-  image.
-  - **Extended attributes and devices.** A layer has neither. File capabilities are an
-    extended attribute, so a program that needs one, as one that binds a low port without
-    being root, cannot be given it. Nor can a device, a pipe or a socket be made.
-  - **Who writes a merged `/etc/passwd`.** ooci says which number a name is from the bytes of
-    a `/etc/passwd` and a `/etc/group`: the base's, or the caller's. Where a package adds a
-    user, somebody must add the line to the base's file and put the whole file in a layer.
-    ooci does neither, and which side does is not decided.
+- **Not built / TODO:**
+  - a timestamp of a timestamping authority (RFC 3161), and signatures in COSE;
+  - live GCS and Azure registry tests in CI (only live S3 is wired up in `.github/workflows/ci.yml`).
+- **Open, on Orbital's side** (tracked in `orbitalv3/docs/Plan.md`):
+  - **Merging `/etc/passwd` and `/etc/group`:** `ooci` reads them via `Layout::read_file` and
+    `Owners`; user declaration and merging into a base image's files stays on Orbital's side.
+  - **Extended attributes and devices:** deferred until an Orbital package needs them (e.g.
+    file capabilities via PAX `SCHILY.xattr.*`).
+  - **Container tree layout and layering:** tree prefix (`/opt/pel` vs `/`) and per-package
+    layering strategy.
 
 ## What it is to do
 

@@ -3,7 +3,7 @@
 Notable changes to ooci, newest first. Versions follow [semantic versioning](https://semver.org); while
 the version is 0.x, a minor release may change the API.
 
-## Unreleased
+## v0.1.0 - 2026-12-31
 
 - **Whiteouts in layers:** `Entry::whiteout` hides a path from lower layers (`.wh.<name>`)
   and `Entry::opaque` hides everything below a directory (`.wh..wh..opq`), while raw `.wh.*`

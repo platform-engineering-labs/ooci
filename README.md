@@ -2,7 +2,8 @@
 
 OCI images in object stores: publish and pull without a registry server. A Rust library.
 
-> **Status:** under active development, and not released yet. The API may still change.
+> **Status:** under active development. Releases are 0.x: the API may still change between
+> minor versions.
 
 The objects of a store are laid out as the paths of the OCI distribution API, so a store that
 is served over HTTPS is a registry that Docker, podman, containerd, skopeo and crane pull from,
@@ -64,7 +65,7 @@ resolver.
 
 ```toml
 [dependencies]
-ooci = { git = "https://github.com/platform-engineering-labs/ooci", features = ["s3"] }
+ooci = { git = "https://github.com/platform-engineering-labs/ooci", tag = "v0.1.0", features = ["s3"] }
 ```
 
 ## Use
