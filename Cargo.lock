@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "ooci"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -2615,8 +2615,8 @@ dependencies = [
 
 [[package]]
 name = "ostore"
-version = "0.1.0"
-source = "git+https://github.com/platform-engineering-labs/ostore?tag=v0.1.0#70a65368313e143d438ee081fa709c993708d4e4"
+version = "0.1.1"
+source = "git+https://github.com/platform-engineering-labs/ostore?tag=v0.1.1#efa8a2c8919406aafbe0d9208dfc075cff57b951"
 dependencies = [
  "aws-config",
  "aws-credential-types",

@@ -3,6 +3,16 @@
 Notable changes to ooci, newest first. Versions follow [semantic versioning](https://semver.org); while
 the version is 0.x, a minor release may change the API.
 
+## v0.1.1 - 2027-01-01
+
+- **ostore is v0.1.1**, which puts five things right in the stores beneath a registry.
+  Credentials that are named and cannot be got are an error when a registry is opened, where
+  the registry was read as anybody may read it before, and an image that was there was said
+  not to be. A listing that fails part of the way is an error and not a short list. A tag or
+  a list that is written on a condition to a bucket that is gone is an error, where it was
+  taken for another writer and tried again. An error from reading says which object it was
+  and how much had been read. Nothing of ooci's own changed.
+
 ## v0.1.0 - 2026-12-31
 
 - **Whiteouts in layers:** `Entry::whiteout` hides a path from lower layers (`.wh.<name>`)

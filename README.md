@@ -65,7 +65,7 @@ resolver.
 
 ```toml
 [dependencies]
-ooci = { git = "https://github.com/platform-engineering-labs/ooci", tag = "v0.1.0", features = ["s3"] }
+ooci = { git = "https://github.com/platform-engineering-labs/ooci", tag = "v0.1.1", features = ["s3"] }
 ```
 
 ## Use
